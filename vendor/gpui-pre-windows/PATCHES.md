@@ -16,5 +16,11 @@ right-to-left text (Arabic, Hebrew, ...) needs visual glyph ordering.
 
 The Windows event handler also translates native touchscreen pans into pixel scroll events. It keeps the pan attached to the control where the gesture started.
 
+Windows with an explicit display are created on that display to keep restore sizes correct across monitors with different DPI.
+
+The DirectX atlas keeps one emptied image texture as a spare instead of
+releasing it, so a playing video (a new image every frame) reuses two textures
+instead of creating and releasing one per frame.
+
 Every change is marked with "Stream Tube patch". Drop this folder and the
 `[patch.crates-io]` entry in `Cargo.toml` once upstream handles bidi text and touchscreen scrolling.

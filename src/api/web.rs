@@ -20,7 +20,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-pub(super) const WEB_VERSION: &str = "2.20251120.01.00";
+/// Fallback WEB client version if the live one can't be fetched; the account's
+/// calls prefer `reporting::web_client_version()`.
+pub(super) const WEB_VERSION: &str = "2.20261125.00.00";
 const ORIGIN: &str = "https://www.youtube.com";
 const SIGN_IN_URL: &str = "https://accounts.google.com/ServiceLogin?service=youtube&uilel=3&passive=true&continue=https%3A%2F%2Fwww.youtube.com%2Fsignin%3Faction_handle_signin%3Dtrue%26app%3Ddesktop%26next%3Dhttps%253A%252F%252Fwww.youtube.com%252F";
 
@@ -59,14 +61,27 @@ fn has_login(c: &BTreeMap<String, String>) -> bool {
     (c.contains_key("SAPISID") || c.contains_key("__Secure-3PAPISID")) && (c.contains_key("SID") || c.contains_key("__Secure-3PSID"))
 }
 
+/// Whether a browser sign-in is stored (even if temporarily masked by Incognito).
+pub fn has_stored_session() -> bool {
+    session().lock().is_some()
+}
+
+/// The stored browser session's account name (even if temporarily masked by Incognito).
+pub fn stored_account_name() -> Option<String> {
+    session().lock().as_ref().and_then(|s| s.account.clone())
+}
+
 /// Whether the browser sign-in is connected.
 pub fn connected() -> bool {
-    session().lock().is_some()
+    !crate::incognito::active() && has_stored_session()
 }
 
 /// The account name the browser session belongs to.
 pub fn account_name() -> Option<String> {
-    session().lock().as_ref().and_then(|s| s.account.clone())
+    if crate::incognito::active() {
+        return None;
+    }
+    stored_account_name()
 }
 
 pub fn disconnect() {
@@ -93,6 +108,9 @@ fn connect(cookies: BTreeMap<String, String>, page_id: Option<String>) -> Result
 /// yt-dlp, in the private profile folder under a name of its own. The caller
 /// deletes it when yt-dlp is done. None when the browser sign-in isn't connected.
 pub fn write_cookies_file() -> Option<PathBuf> {
+    if crate::incognito::active() {
+        return None;
+    }
     use std::sync::atomic::AtomicU64;
     static N: AtomicU64 = AtomicU64::new(0);
     let text = {
@@ -161,6 +179,9 @@ fn sapisid_auth(session: &Session) -> Option<String> {
 
 /// A call to the YouTube website's API as the signed-in user.
 pub(crate) fn session_identity() -> Option<Arc<()>> {
+    if crate::incognito::active() {
+        return None;
+    }
     session().lock().as_ref().map(|connected| connected.identity.clone())
 }
 
@@ -169,6 +190,9 @@ pub(crate) fn is_current_session(identity: &Arc<()>) -> bool {
 }
 
 pub(crate) fn web_call_for_session(identity: &Arc<()>, endpoint: &str, body: Value) -> Result<Value> {
+    if crate::incognito::active() {
+        return Err(anyhow!("browser sign-in not connected"));
+    }
     let connected = session().lock().clone().filter(|connected| Arc::ptr_eq(&connected.identity, identity))
         .ok_or_else(|| anyhow!("browser session changed"))?;
     web_call_with_session(&connected, endpoint, body)
@@ -183,7 +207,8 @@ fn web_call_with_session(session: &Session, endpoint: &str, mut body: Value) -> 
     let cookie = cookie_header(session);
     let auth = sapisid_auth(session).ok_or_else(|| anyhow!("browser sign-in not connected"))?;
     let st = crate::store::settings_snapshot();
-    body["context"] = json!({ "client": { "clientName": "WEB", "clientVersion": WEB_VERSION, "hl": st.language, "gl": st.region } });
+    let cver = reporting::web_client_version();
+    body["context"] = json!({ "client": { "clientName": "WEB", "clientVersion": cver, "hl": st.language, "gl": st.region } });
     let mut headers: Vec<(&str, &str)> = vec![
         ("Cookie", &cookie),
         ("Authorization", &auth),
@@ -193,7 +218,7 @@ fn web_call_with_session(session: &Session, endpoint: &str, mut body: Value) -> 
         ("X-Goog-AuthUser", "0"),
         ("X-Youtube-Bootstrap-Logged-In", "true"),
         ("X-Youtube-Client-Name", "1"),
-        ("X-Youtube-Client-Version", WEB_VERSION),
+        ("X-Youtube-Client-Version", cver),
     ];
     add_page_id(&mut headers, session);
     let (status, v) = http::post_session_json(
@@ -228,6 +253,9 @@ fn fetch_account_name(session: &Session) -> Result<String> {
 }
 
 fn active_session() -> Option<Arc<Session>> {
+    if crate::incognito::active() {
+        return None;
+    }
     session().lock().clone()
 }
 
@@ -249,6 +277,9 @@ impl HistorySession {
     }
 
     pub(super) fn if_current<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        if crate::incognito::active() {
+            return None;
+        }
         let active = session().lock();
         active.as_ref().filter(|s| Arc::ptr_eq(s, &self.0)).map(|_| f())
     }
@@ -583,12 +614,34 @@ fn sign_in_command(exe: &std::path::Path, profile: &std::path::Path) -> std::pro
     cmd
 }
 
+fn profile_in_use(profile: &std::path::Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let lock = profile.join("lockfile");
+        if !lock.exists() {
+            return false;
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&lock)
+            .is_err()
+    }
+    #[cfg(unix)]
+    {
+        profile.join("SingletonLock").symlink_metadata().is_ok()
+    }
+}
+
 /// Step one: a plain browser window, with nothing attached to it, for the user to
 /// sign in. Returns once they have signed in and chose the channel (or closed the
 /// window after signing in); the window is closed so the browser saves its cookies.
 fn sign_in_window(exe: &std::path::Path, profile: &std::path::Path, cancel: &AtomicBool, ready: &AtomicBool, confirmed: &AtomicBool) -> Result<()> {
     let mut child = sign_in_command(exe, profile).args(["--new-window", SIGN_IN_URL]).spawn().context("couldn't start the browser")?;
     let started = Instant::now();
+    let mut detached = false;
     let result = loop {
         std::thread::sleep(Duration::from_millis(1000));
         if cancel.load(Ordering::Relaxed) {
@@ -601,8 +654,26 @@ fn sign_in_window(exe: &std::path::Path, profile: &std::path::Path, cancel: &Ato
                 break Ok(());
             }
         }
-        if let Ok(Some(_)) = child.try_wait() {
-            // closing the window after signing in is as good as confirming
+        if !detached {
+            if let Ok(Some(_)) = child.try_wait() {
+                // Some browsers (e.g. Edge with Startup Boost or wrapper launchers)
+                // hand off to a background process and exit the initial PID right
+                // after opening the window (#436).
+                if started.elapsed() < Duration::from_secs(6) {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                if profile_in_use(profile) {
+                    detached = true;
+                    continue;
+                }
+                // closing the window after signing in is as good as confirming
+                break if signed_in || profile_has_login(profile) {
+                    Ok(())
+                } else {
+                    Err(anyhow!("The browser was closed before sign-in finished."))
+                };
+            }
+        } else if !profile_in_use(profile) {
             break if signed_in || profile_has_login(profile) {
                 Ok(())
             } else {
@@ -613,7 +684,9 @@ fn sign_in_window(exe: &std::path::Path, profile: &std::path::Path, cancel: &Ato
             break Err(anyhow!("Sign-in timed out."));
         }
     };
-    close_gracefully(&mut child);
+    if !detached {
+        close_gracefully(&mut child);
+    }
     result
 }
 

@@ -436,6 +436,7 @@ impl SettingsPage {
             let credit = match language {
                 AppLanguage::Azerbaijani => "POMI (MrPOMIDOR4EK)",
                 AppLanguage::Russian => "Kushida",
+                AppLanguage::Vietnamese => "byocao",
                 _ => "",
             };
             (name.to_string(), credit.to_string(), selected, language)
@@ -630,29 +631,52 @@ impl SettingsPage {
 
     fn general(&self, cx: &mut Context<Self>) -> Div {
         let s = store::settings_snapshot();
-        let account = crate::api::auth::account().filter(|_| crate::api::auth::signed_in());
-        let account_ctl = if account.is_some() {
+        let incognito = crate::incognito::active();
+        let account = crate::api::auth::stored_account().filter(|_| crate::api::auth::has_stored_account());
+        let account_ctl = if incognito {
+            pill("acct-incognito-off", Some("incognito"), "Turn off Incognito", cx)
+                .on_click(|_, _, cx| crate::ui::app::set_incognito(false, cx))
+        } else if account.is_some() {
             pill("acct-out", Some("log-out"), "Sign out", cx).on_click(|_, _, cx| crate::ui::app::sign_out(cx))
         } else {
             pill("acct-in", Some("circle-user"), "Sign in", cx).on_click(|_, window, cx| crate::ui::app::open_sign_in(window, cx))
         };
-        let account_desc = account.map(|a| a.name).unwrap_or_else(|| t("Personal recommendations, subscriptions, likes and history").into());
+        let account_desc = if incognito {
+            match account {
+                Some(a) => tf!("{0} · Paused while Incognito is on", a.name),
+                None => t("Paused while Incognito is on").into(),
+            }
+        } else {
+            account.map(|a| a.name).unwrap_or_else(|| t("Personal recommendations, subscriptions, likes and history").into())
+        };
         card(cx)
             .child(row_text(t("YouTube account"), &account_desc, account_ctl, cx))
             .child({
-                let (desc, ctl) = match crate::api::web::account_name().filter(|_| crate::api::web::connected()) {
-                    Some(name) => (
-                        tf!("Connected as {0}. Videos you watch here show in your YouTube history and resume where you stopped on your other devices", name),
-                        pill("web-out", Some("unlink"), "Disconnect", cx).on_click(|_, _, cx| crate::ui::app::disconnect_web(cx)),
-                    ),
-                    None if crate::api::auth::signed_in() => (
-                        "Your YouTube sign-in already does this: videos you watch here show in your YouTube history and resume on your phone. A browser session is a fallback for when that stops working".to_string(),
-                        pill("web-in", Some("history"), "Connect", cx).on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
-                    ),
-                    None => (
-                        "Sign in through your browser so videos you watch here show in your YouTube history and resume on your phone. It also plays age-restricted videos and ones YouTube shows a bot check for".to_string(),
-                        pill("web-in", Some("history"), "Connect", cx).on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
-                    ),
+                let (desc, ctl) = if incognito {
+                    let desc = match crate::api::web::stored_account_name().filter(|_| crate::api::web::has_stored_session()) {
+                        Some(name) => tf!("{0} · Paused while Incognito is on", name),
+                        None => t("Paused while Incognito is on").into(),
+                    };
+                    (
+                        desc,
+                        pill("web-incognito-off", Some("incognito"), "Turn off Incognito", cx)
+                            .on_click(|_, _, cx| crate::ui::app::set_incognito(false, cx)),
+                    )
+                } else {
+                    match crate::api::web::account_name().filter(|_| crate::api::web::connected()) {
+                        Some(name) => (
+                            tf!("Connected as {0}. Videos you watch here show in your YouTube history and resume where you stopped on your other devices", name),
+                            pill("web-out", Some("unlink"), "Disconnect", cx).on_click(|_, _, cx| crate::ui::app::disconnect_web(cx)),
+                        ),
+                        None if crate::api::auth::signed_in() => (
+                            "Your YouTube sign-in already does this: videos you watch here show in your YouTube history and resume on your phone. A browser session is a fallback for when that stops working".to_string(),
+                            pill("web-in", Some("history"), "Connect", cx).on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
+                        ),
+                        None => (
+                            "Sign in through your browser so videos you watch here show in your YouTube history and resume on your phone. It also plays age-restricted videos and ones YouTube shows a bot check for".to_string(),
+                            pill("web-in", Some("history"), "Connect", cx).on_click(|_, _, cx| crate::ui::app::open_web_sign_in(cx)),
+                        ),
+                    }
                 };
                 row("YouTube watch history", &desc, ctl, cx)
             })
@@ -759,11 +783,24 @@ impl SettingsPage {
             ))
             .child(row("Preferred codec", "", self.choice("codec", &[("vp9".to_string(), "VP9"), ("av1".to_string(), "AV1"), ("h264".to_string(), "H.264")], s.codec_pref.clone(), |s, v| s.codec_pref = v, cx), cx))
             .child(row("Default speed", "", self.choice("speed", &[(0.75f64, "0.75x"), (1.0, "1x"), (1.25, "1.25x"), (1.5, "1.5x"), (1.75, "1.75x"), (2.0, "2x")], s.default_speed, |s, v| s.default_speed = v, cx), cx))
+            .child(row("Remember speed across videos", "", switch("rspeed", s.remember_speed, |s, v| s.remember_speed = v, cx), cx))
             .child(row("Remember speed per channel", "", switch("rsp", s.remember_speed_per_channel, |s, v| s.remember_speed_per_channel = v, cx), cx))
             .child(row("Autoplay next video", "", switch("autoplay", s.autoplay_next, |s, v| s.autoplay_next = v, cx), cx))
             .child(row("Resume where you left off", "", switch("resume", s.resume_playback, |s, v| s.resume_playback = v, cx), cx))
             .child(row("Loop videos by default", "", switch("loop", s.loop_video, |s, v| s.loop_video = v, cx), cx))
             .child(row("Audio only mode", "", switch("ao", s.audio_only, |s, v| s.audio_only = v, cx), cx))
+            .child(row(
+                "Normalize volume",
+                "Turn loud videos down to YouTube's level. Works with the equalizer",
+                switch("norm-vol", s.normalize_volume, |s, v| s.normalize_volume = v, cx),
+                cx,
+            ))
+            .child(row(
+                "Show only YouTube playlists when saving",
+                "Hide local playlists in the Save to playlist menu when signed in",
+                switch("yt-pl-only", s.only_youtube_playlists_in_save, |s, v| s.only_youtube_playlists_in_save = v, cx),
+                cx,
+            ))
             .child(row("Hardware decoding", "Takes effect after restart", switch("hw", s.hwdec, |s, v| s.hwdec = v, cx), cx))
             .child(row("Captions on by default", "", switch("cc", s.captions_enabled, |s, v| s.captions_enabled = v, cx), cx))
             .child(row("Caption language", "Preferred subtitle track", self.dropdown("dd-cap", crate::locale::CAPTION_LANGUAGES, s.captions_lang.clone(), |s, v| s.captions_lang = v, cx), cx))
@@ -1035,6 +1072,7 @@ impl SettingsPage {
                     .child(row("Hide Shorts", "", switch("hs", s.hide_shorts, |s, v| s.hide_shorts = v, cx), cx))
                     .child(row("Hide live streams", "", switch("hl", s.hide_live, |s, v| s.hide_live = v, cx), cx))
                     .child(row("Hide upcoming / premieres", "", switch("hu", s.hide_upcoming, |s, v| s.hide_upcoming = v, cx), cx))
+                    .child(row("Hide members-only videos", "", switch("hmo", s.hide_members_only, |s, v| s.hide_members_only = v, cx), cx))
                     .child(row("Hide comments", "", switch("hc", s.hide_comments, |s, v| s.hide_comments = v, cx), cx))
                     .child(row("Hide related videos", "", switch("hr", s.hide_related, |s, v| s.hide_related = v, cx), cx))
                     .child(row("Hide description", "", switch("hd", s.hide_description, |s, v| s.hide_description = v, cx), cx))
@@ -1052,7 +1090,35 @@ impl SettingsPage {
             )
             .child(
                 card(cx)
-                    .child(row("Blocked channels", "", div(), cx))
+                    .child(row(
+                        "Blocked channels",
+                        "",
+                        pill("imp-freetube-hidden", Some("upload"), "Import from FreeTube", cx).on_click(|_, _, cx| {
+                            let rx = cx.prompt_for_paths(PathPromptOptions {
+                                files: true,
+                                directories: false,
+                                multiple: false,
+                                prompt: Some(t("Choose FreeTube's settings.db").into()),
+                            });
+                            cx.spawn(async move |cx| {
+                                if let Ok(Ok(Some(paths))) = rx.await {
+                                    if let Some(path) = paths.into_iter().next() {
+                                        let res = blocking(move || crate::import::import_freetube_blocked_channels(&path)).await;
+                                        let _ = cx.update(|cx| match res {
+                                            Ok(n) if n > 0 => {
+                                                toast(cx, tf!("Imported {0} blocked channels", n));
+                                                cx.refresh_windows();
+                                            }
+                                            Ok(_) => toast(cx, t("No new blocked channels in this file")),
+                                            Err(e) => toast(cx, tf!("Import failed: {0}", e)),
+                                        });
+                                    }
+                                }
+                            })
+                            .detach();
+                        }),
+                        cx,
+                    ))
                     .child(div().py_2().child(if s.blocked_channels.is_empty() { div().text_xs().text_color(p.text2).child(t("None")).into_any_element() } else { chans.into_any_element() })),
             )
             .child(
@@ -1233,7 +1299,7 @@ impl SettingsPage {
                                                 Err(e) => toast(cx, tf!("Import failed: {0}", e)),
                                             }
                                             cx.set_global(crate::ui::cards::Watched(store::progress_map()));
-                                            cx.refresh_windows();
+                                            apply_theme(None, cx);
                                         });
                                     }
                                 }
@@ -1269,7 +1335,9 @@ impl SettingsPage {
             .child(row("yt-dlp", self.ytdlp_version.as_deref().unwrap_or("not installed"), div(), cx))
             .child({
                 use crate::updater::Status;
-                let status = cx.default_global::<crate::updater::Updates>().status.clone();
+                // read, not `default_global`: that counts as a change, and every
+                // observer re-rendering this redrew the window on every frame
+                let status = cx.try_global::<crate::updater::Updates>().map(|u| u.status.clone()).unwrap_or(Status::Idle);
                 let text = match &status {
                     Status::Idle => t("Pre-releases included").to_string(),
                     Status::Checking => t("Checking…").to_string(),
@@ -1285,6 +1353,7 @@ impl SettingsPage {
                 row("Updates", &text, btn, cx)
             })
             .child(row("Check for updates at startup", "", switch("upd-auto", s.check_updates, |s, v| s.check_updates = v, cx), cx))
+            .child(row("Delete downloaded installer after update", "Frees disk space once the update finishes installing", switch("upd-del", s.delete_installer_after_update, |s, v| s.delete_installer_after_update = v, cx), cx))
             .child(row("Releases", "Changelog and downloads on GitHub", pill("upd-page", Some("external-link"), "Open", cx).on_click(|_, _, _| {
                 let _ = open::that(crate::updater::RELEASES_PAGE);
             }), cx))

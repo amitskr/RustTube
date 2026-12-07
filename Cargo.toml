@@ -1,6 +1,6 @@
 [package]
 name = "rusttube"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 description = "A YouTube desktop client in Rust + GPUI with SponsorBlock, DeArrow, RYD, local subscriptions & macOS/Windows/Linux support"
 license = "MIT"
@@ -64,6 +64,16 @@ embed-resource = "3"
 # needs visual glyph ordering. See vendor/gpui-pre-windows/PATCHES.md.
 [patch.crates-io]
 gpui-pre-windows = { path = "vendor/gpui-pre-windows" }
+# GPUI's WGPU/cosmic-text backend with one fix: right-to-left lines (Arabic,
+# Hebrew) need visual left-to-right glyph ordering. See vendor/gpui-pre-wgpu/PATCHES.md.
+gpui-pre-wgpu = { path = "vendor/gpui-pre-wgpu" }
+# GPUI's Linux backend with one fix: the Wayland client binds wl_touch and feeds
+# touches to GPUI's gesture recognizer (tap = click, swipe = scroll). See
+# vendor/gpui-pre-linux/PATCHES.md.
+gpui-pre-linux = { path = "vendor/gpui-pre-linux" }
+# GPUI core with one fix: a touch pan that starts with a sideways wobble switches
+# to the axis the finger really moves on. See vendor/gpui-pre/PATCHES.md.
+gpui-pre = { path = "vendor/gpui-pre" }
 # xim-ctext 0.3 with a decoder that handles non-UTF-8 compound text such as
 # Cyrillic, which made typing in some Linux input methods crash the app (#248).
 # See vendor/xim-ctext/Cargo.toml.

@@ -57,6 +57,50 @@ pub fn prefetch_on_hover(video_id: &str) {
 }
 
 fn resolve(video_id: &str) -> Result<StreamInfo> {
+    let res = resolve_once(video_id);
+    match res {
+        Err(e) if bot_check(&format!("{e:#}")) => with_other_family(video_id, e),
+        other => other,
+    }
+}
+
+/// "Sign in to confirm you're not a bot": YouTube flagged this network's address.
+fn bot_check(error: &str) -> bool {
+    error.to_ascii_lowercase().contains("not a bot")
+}
+
+/// YouTube's bot check is per address: on some networks it refuses a video over
+/// IPv6 and plays it over IPv4, or the other way round. Tries the other family
+/// once; when that plays, the rest of the session stays on it.
+fn with_other_family(video_id: &str, first: anyhow::Error) -> Result<StreamInfo> {
+    // one switch at a time: a second resolution refused the same way waits, then
+    // finds the family already switched and tries it as is
+    static SWITCHING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let before = http::family(&crate::store::settings_snapshot());
+    let _guard = SWITCHING.lock();
+    if http::family(&crate::store::settings_snapshot()) != before {
+        return resolve_once(video_id).map_err(|_| first);
+    }
+    if !http::switch_family() {
+        return Err(first);
+    }
+    let after = http::family(&crate::store::settings_snapshot());
+    match resolve_once(video_id) {
+        Ok(info) => {
+            eprintln!("[streams] bot check on {before:?}; {video_id} plays on {after:?}, which new requests now use");
+            Ok(info)
+        }
+        Err(e) => {
+            http::switch_family();
+            if crate::perf::on() {
+                eprintln!("[streams] {after:?} refused {video_id} too: {e:#}");
+            }
+            Err(first)
+        }
+    }
+}
+
+fn resolve_once(video_id: &str) -> Result<StreamInfo> {
     let res = resolve_anonymous(video_id);
     let res = match res {
         // the TV client answers live streams without an HLS manifest, and live
@@ -845,6 +889,92 @@ fn extract_innertube_original_lang(r: &Value) -> Option<String> {
     None
 }
 
+fn parse_endscreen(r: &Value) -> Vec<EndScreenElement> {
+    let Some(elements) = r.pointer("/endscreen/endscreenRenderer/elements").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in elements {
+        let Some(el) = item.get("endscreenElementRenderer") else { continue };
+        let style = s(el, "/style").unwrap_or_default();
+        let left = el.get("left").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let top = el.get("top").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let width = el.get("width").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let aspect_ratio = el.get("aspectRatio").and_then(Value::as_f64).unwrap_or(16.0 / 9.0) as f32;
+        let start_ms = el.get("startMs").and_then(|v| v.as_str().and_then(|x| x.parse::<f64>().ok()).or_else(|| v.as_f64())).unwrap_or(0.0);
+        let end_ms = el.get("endMs").and_then(|v| v.as_str().and_then(|x| x.parse::<f64>().ok()).or_else(|| v.as_f64())).unwrap_or(0.0);
+        if width <= 0.0 || end_ms <= start_ms {
+            continue;
+        }
+        let title = el.get("title").map(text).unwrap_or_default();
+        let image = el
+            .pointer("/image/thumbnails")
+            .and_then(Value::as_array)
+            .and_then(|ts| ts.last())
+            .and_then(|t| s(t, "/url"));
+        let target = if let Some(vid) = s(el, "/endpoint/watchEndpoint/videoId") {
+            let pid = s(el, "/endpoint/watchEndpoint/playlistId");
+            if style == "PLAYLIST" {
+                pid.map(|id| EndScreenTarget::Playlist { id, video_id: Some(vid) })
+            } else {
+                Some(EndScreenTarget::Video { id: vid, playlist_id: pid })
+            }
+        } else if let Some(pid) = s(el, "/endpoint/watchPlaylistEndpoint/playlistId") {
+            Some(EndScreenTarget::Playlist { id: pid, video_id: None })
+        } else if let Some(cid) = s(el, "/endpoint/browseEndpoint/browseId") {
+            if cid.starts_with("VL") {
+                Some(EndScreenTarget::Playlist { id: cid.trim_start_matches("VL").to_string(), video_id: None })
+            } else {
+                Some(EndScreenTarget::Channel { id: cid })
+            }
+        } else {
+            None
+        };
+        if target.is_none() {
+            continue;
+        }
+        out.push(EndScreenElement {
+            style,
+            title,
+            image,
+            left,
+            top,
+            width,
+            aspect_ratio: aspect_ratio.max(0.25),
+            start_secs: start_ms / 1000.0,
+            end_secs: end_ms / 1000.0,
+            target,
+        });
+    }
+    out
+}
+
+/// Fetches end-screen cards from the web player endpoint when the stream client
+/// didn't include them (#334).
+pub fn fetch_endscreen(video_id: &str) -> Vec<EndScreenElement> {
+    let s = crate::store::settings_snapshot();
+    let body = json!({
+        "videoId": video_id,
+        "contentCheckOk": true,
+        "racyCheckOk": true,
+        "context": { "client": {
+            "clientName": "WEB",
+            "clientVersion": "2.20260101.00.00",
+            "hl": s.language,
+            "gl": s.region,
+        }},
+    });
+    let headers = [
+        ("User-Agent", crate::api::http::BROWSER_UA),
+        ("X-YouTube-Client-Name", "1"),
+        ("X-YouTube-Client-Version", "2.20260101.00.00"),
+        ("Origin", "https://www.youtube.com"),
+    ];
+    http::post_json("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", &body, &headers)
+        .map(|r| parse_endscreen(&r))
+        .unwrap_or_default()
+}
+
 fn parse_player(r: &Value) -> StreamInfo {
     let vd = r.get("videoDetails").cloned().unwrap_or(Value::Null);
     let sd = r.get("streamingData").cloned().unwrap_or(Value::Null);
@@ -858,6 +988,8 @@ fn parse_player(r: &Value) -> StreamInfo {
         description: s(&vd, "/shortDescription").unwrap_or_default(),
         is_live: vd.get("isLive").and_then(Value::as_bool).unwrap_or(false),
         hls_url: s(&sd, "/hlsManifestUrl"),
+        loudness_db: r.pointer("/playerConfig/audioConfig/loudnessDb").and_then(Value::as_f64),
+        endscreen: parse_endscreen(r),
         ..Default::default()
     };
     for f in sd.get("adaptiveFormats").and_then(Value::as_array).into_iter().flatten() {
@@ -1082,8 +1214,8 @@ fn ytdlp_streams_with(video_id: &str, cookies: Option<&std::path::Path>) -> Resu
     if let Some(p) = crate::store::proxy_setting() {
         cmd.arg("--proxy").arg(p);
     }
-    if crate::store::settings_snapshot().ipv4_only {
-        cmd.arg("--force-ipv4");
+    if let Some(flag) = http::ytdlp_family_arg() {
+        cmd.arg(flag);
     }
     cmd.args(crate::api::jsc::ytdlp_runtime_args());
     cmd.env("PYTHONIOENCODING", "utf-8");
@@ -1353,6 +1485,33 @@ pub fn mpv_source(video: Option<&StreamFormat>, audio: Option<&StreamFormat>, du
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// STREAMTUBE_TEST_VIDEO=<id refused over one family> STREAMTUBE_TEST_IPV4_ONLY=0|1
+    #[test]
+    #[ignore]
+    fn live_bot_check_switches_family() {
+        let id = std::env::var("STREAMTUBE_TEST_VIDEO").expect("STREAMTUBE_TEST_VIDEO");
+        let v4 = std::env::var("STREAMTUBE_TEST_IPV4_ONLY").is_ok_and(|v| v == "1");
+        crate::store::update_settings(|s| {
+            s.ipv4_only = v4;
+            s.stream_backend = "auto".into();
+        });
+        let start = http::family(&crate::store::settings_snapshot());
+        let first = resolve_once(&id);
+        eprintln!("{start:?} alone: {}", match &first { Ok(_) => "ok".to_string(), Err(e) => format!("{e:#}").lines().next().unwrap_or("").to_string() });
+        let info = resolve(&id).expect("resolves with the family switch");
+        let now = http::family(&crate::store::settings_snapshot());
+        eprintln!("resolved via {} on {now:?}", info.source);
+        let url = info.hls_url.clone().or_else(|| info.video.first().map(|f| f.url.clone())).expect("a stream url");
+        let fam = http::family_of_url(&url);
+        eprintln!("stream url bound to {fam:?}");
+        let r = crate::player::proxy::agent(&url).get(&url).header("User-Agent", http::BROWSER_UA).header("Range", "bytes=0-1023").call().expect("fetch");
+        eprintln!("fetch status {}", r.status());
+        assert!(r.status().as_u16() < 400);
+        if first.is_err() {
+            assert_ne!(start, now, "the family stays switched after it worked");
+        }
+    }
+
     #[test]
     #[ignore]
     fn live_streams() {
@@ -1373,6 +1532,17 @@ mod tests {
             println!("downloaded {} bytes of itag {}", bytes.len(), v.itag);
             assert!(bytes.len() > 500_000);
         }
+    }
+
+    #[test]
+    fn reads_static_loudness_from_player_config() {
+        let r = serde_json::json!({
+            "playerConfig": {"audioConfig": {"loudnessDb": 7.57, "perceptualLoudnessDb": -13.43}},
+            "streamingData": {"adaptiveFormats": [], "formats": []}
+        });
+        assert_eq!(parse_player(&r).loudness_db, Some(7.57));
+        let r = serde_json::json!({"playerConfig": {"audioConfig": {}}, "streamingData": {}});
+        assert_eq!(parse_player(&r).loudness_db, None);
     }
 
     #[test]
