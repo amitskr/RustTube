@@ -39,6 +39,14 @@ pub struct RenderImageParams {
     pub frame_index: usize,
 }
 
+// Stream Tube patch: GPU-resident Windows video images.
+#[cfg(windows)]
+mod d3d11_image;
+#[cfg(windows)]
+pub use d3d11_image::*;
+
+static NEXT_IMAGE_ID: AtomicUsize = AtomicUsize::new(0);
+
 /// A cached and processed image, in BGRA format
 pub struct RenderImage {
     /// The ID associated with this image
@@ -46,6 +54,8 @@ pub struct RenderImage {
     /// The scale factor of this image on render.
     pub(crate) scale_factor: f32,
     data: SmallVec<[Frame; 1]>,
+    #[cfg(windows)]
+    gpu: Option<std::sync::Arc<D3D11Image>>,
 }
 
 impl PartialEq for RenderImage {
@@ -59,13 +69,30 @@ impl Eq for RenderImage {}
 impl RenderImage {
     /// Create a new image from the given data.
     pub fn new(data: impl Into<SmallVec<[Frame; 1]>>) -> Self {
-        static NEXT_ID: AtomicUsize = AtomicUsize::new(0);
-
         Self {
-            id: ImageId(NEXT_ID.fetch_add(1, SeqCst)),
+            id: ImageId(NEXT_IMAGE_ID.fetch_add(1, SeqCst)),
             scale_factor: 1.0,
             data: data.into(),
+            #[cfg(windows)]
+            gpu: None,
         }
+    }
+
+    /// Create an image backed by a shared GPU texture, without a CPU pixel buffer.
+    #[cfg(windows)]
+    pub fn from_d3d11(image: std::sync::Arc<D3D11Image>) -> Self {
+        Self {
+            id: ImageId(NEXT_IMAGE_ID.fetch_add(1, SeqCst)),
+            scale_factor: 1.0,
+            data: SmallVec::new(),
+            gpu: Some(image),
+        }
+    }
+
+    /// The texture backing this image, if it is GPU-resident.
+    #[cfg(windows)]
+    pub fn d3d11_image(&self) -> Option<&std::sync::Arc<D3D11Image>> {
+        self.gpu.as_ref()
     }
 
     /// Convert this image into a byte slice.
@@ -77,6 +104,10 @@ impl RenderImage {
 
     /// Get the size of this image, in pixels.
     pub fn size(&self, frame_index: usize) -> Size<DevicePixels> {
+        #[cfg(windows)]
+        if let Some(image) = &self.gpu {
+            return if frame_index == 0 { image.size } else { Size::default() };
+        }
         self.data
             .get(frame_index)
             .map(|frame| {
@@ -102,6 +133,10 @@ impl RenderImage {
 
     /// Get the number of frames for this image.
     pub fn frame_count(&self) -> usize {
+        #[cfg(windows)]
+        if self.gpu.is_some() {
+            return 1;
+        }
         self.data.len()
     }
 }

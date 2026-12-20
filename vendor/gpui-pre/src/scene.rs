@@ -771,6 +771,11 @@ pub struct PaintSurface {
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     pub image_buffer: objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>,
+    // Stream Tube patch: retain GPU pictures through cached scenes.
+    #[cfg(windows)]
+    pub image: std::sync::Arc<crate::D3D11Image>,
+    #[cfg(windows)]
+    pub sprite: PolychromeSprite,
 }
 
 impl From<PaintSurface> for Primitive {

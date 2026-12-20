@@ -62,6 +62,7 @@ pub struct Player {
     /// speed to go back to while a press-and-hold plays at 2x
     pub boost: Option<f64>,
     mpv: Option<Arc<Mpv>>,
+    force_software_renderer: bool,
     engine_generation: u64,
     foreground: bool,
     in_pip: bool,
@@ -289,6 +290,7 @@ impl Player {
         Self {
             caption_margin: std::cell::Cell::new(CAPTION_MARGIN),
             mpv: None,
+            force_software_renderer: false,
             engine_generation: 0,
             foreground: true,
             in_pip: false,
@@ -583,7 +585,7 @@ impl Player {
         }
         let refs: Vec<(&str, &str)> = opts_owned.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
         let t_init = std::time::Instant::now();
-        let created = Mpv::new(&refs, move |ev| {
+        let created = Mpv::new_for_app(&refs, cx, self.force_software_renderer, move |ev| {
             let _ = tx.unbounded_send(ev);
         });
         if crate::perf::on() {
@@ -591,6 +593,7 @@ impl Player {
         }
         match created {
             Ok(m) => {
+                m.set_analysis_interval(analysis_interval(&s));
                 self.mpv = Some(m.clone());
                 self.engine_generation += 1;
                 self.apply_ab_loop();
@@ -608,6 +611,7 @@ impl Player {
                             .update(cx, |p, cx| {
                                 if p.engine_generation != generation { return false; }
                                 for e in batch {
+                                    if p.engine_generation != generation { return false; }
                                     p.handle_event(e, cx);
                                 }
                                 true
@@ -646,6 +650,20 @@ impl Player {
         self.mpv.clone()
     }
 
+    #[cfg(windows)]
+    fn recover_renderer(&mut self, reason: &str, cx: &mut Context<Self>) {
+        eprintln!("[mpv] GPU renderer failed, restarting in software: {reason}");
+        self.force_software_renderer = true;
+        self.engine_generation += 1;
+        if let Some(old) = self.mpv.take() {
+            let _ = old.command(&["stop"]);
+        }
+        if self.video.is_some() && self.ensure_mpv(cx).is_some() {
+            self.load_current(Some(self.time), true, cx);
+        }
+        cx.notify();
+    }
+
     fn handle_event(&mut self, ev: MpvEvent, cx: &mut Context<Self>) {
         let tracked = matches!(
             &ev,
@@ -657,6 +675,11 @@ impl Player {
         );
         match ev {
             MpvEvent::Frame => {
+                #[cfg(windows)]
+                if self.mpv.as_ref().is_some_and(|m| m.compositor_changed(cx)) {
+                    self.recover_renderer("compositor device changed", cx);
+                    return;
+                }
                 if !self.foreground && !self.in_pip {
                     if let Some(mpv) = &self.mpv { let _ = mpv.take_frame(); }
                     return;
@@ -675,9 +698,14 @@ impl Player {
                         self.ambient_tick += 1;
                         // Each change re-renders the whole watch page around the glow: follow
                         // the picture's colours about once a second, and only clear changes
+                        let settings = store::settings_snapshot();
+                        m.set_analysis_interval(analysis_interval(&settings));
+                        let has_sample = !f.data.is_empty();
+                        let gpu_sample = f.has_gpu_image();
+                        let (sample_w, sample_h) = f.sample_size;
                         let ambient_due = self.ambient.is_none() || self.ambient_at.elapsed() >= std::time::Duration::from_millis(900);
-                        if ambient_due && self.ambient_tick % 12 == 1 && store::settings_snapshot().ambient_mode {
-                            if let Some(c) = average_color(&f.data, f.width, f.height) {
+                        if has_sample && ambient_due && (gpu_sample || self.ambient_tick % 12 == 1) && settings.ambient_mode {
+                            if let Some(c) = average_color(&f.data, sample_w, sample_h) {
                                 let changed = self.ambient.map(|o| (o.r - c.r).abs() + (o.g - c.g).abs() + (o.b - c.b).abs() > 0.08).unwrap_or(true);
                                 if changed {
                                     self.ambient_at = std::time::Instant::now();
@@ -687,11 +715,10 @@ impl Player {
                             }
                         }
                         // a few looks a second are enough to follow the bars
-                        if self.ambient_tick % 10 == 0 && store::settings_snapshot().aspect_mode == "auto" {
-                            self.auto_crop.feed(super::aspect::detect_bars(&f.data, f.width, f.height));
+                        if has_sample && (gpu_sample || self.ambient_tick % 10 == 0) && settings.aspect_mode == "auto" {
+                            self.auto_crop.feed(super::aspect::detect_bars(&f.data, sample_w, sample_h));
                         }
-                        if let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.data) {
-                            let img = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
+                        if let Some(img) = f.into_image() {
                             if let Some(old) = self.frame.replace(img) {
                                 self.old_frames.push(old);
                             }
@@ -824,6 +851,8 @@ impl Player {
                     cx.notify();
                 }
             }
+            #[cfg(windows)]
+            MpvEvent::RenderFailed(error) => self.recover_renderer(&error, cx),
             MpvEvent::Shutdown => self.mpv = None,
         }
         if tracked {
@@ -1692,7 +1721,8 @@ impl Player {
         let s = store::settings_snapshot();
         self.loop_video = s.loop_video;
         if let Some(m) = &self.mpv {
-            m.set("hwdec", if s.hwdec { "auto-copy" } else { "no" });
+            m.set("hwdec", m.hwdec(s.hwdec));
+            m.set_analysis_interval(analysis_interval(&s));
             m.set(
                 "af",
                 &audio_filter(&s.eq_preset, s.normalize_volume, self.streams.as_ref().and_then(|i| i.loudness_db)),
@@ -2483,6 +2513,10 @@ impl<F: FnMut()> Drop for Guard<F> {
 }
 fn scopeguard<F: FnMut()>(f: F) -> Guard<F> {
     Guard(f)
+}
+
+fn analysis_interval(settings: &store::Settings) -> u64 {
+    if settings.aspect_mode == "auto" { 250 } else if settings.ambient_mode { 1000 } else { 0 }
 }
 
 /// Average colour of a BGRA frame from a sparse sample grid, slightly brightened

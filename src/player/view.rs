@@ -662,8 +662,8 @@ impl Render for PlayerView {
                     move |bounds, _, _| {
                         if let Some(m) = &mpv {
                             // Render at the video's own resolution, or smaller when the
-                            // player shows it smaller: every frame is converted, copied and
-                            // uploaded, so pixels nobody sees cost CPU, memory and GPU time.
+                            // player shows it smaller: unnecessary pixels cost GPU time
+                            // and, with the software renderer, CPU time and upload bandwidth.
                             // The GPU scales the image for display. A 1440p/4K stream only
                             // renders above 1080p when the player is that large (#370).
                             let (vw, vh) = (vsize.0 as f32, vsize.1 as f32);

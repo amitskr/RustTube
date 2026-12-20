@@ -1,4 +1,4 @@
-//! Minimal dynamic binding to libmpv (client API + software render API).
+//! Minimal dynamic binding to libmpv (client API + software and D3D11 render APIs).
 //! libmpv-2.dll is loaded at runtime so no import library is required.
 #![allow(non_camel_case_types)]
 use anyhow::{Result, anyhow};
@@ -9,6 +9,9 @@ use std::ffi::{CStr, CString, c_char, c_int, c_ulong, c_void};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+#[cfg(windows)]
+mod d3d11;
 
 type mpv_handle = c_void;
 type mpv_render_context = c_void;
@@ -433,6 +436,8 @@ pub enum MpvEvent {
     EndFile { eof: bool, error: Option<String> },
     Prop(&'static str, PropValue),
     Frame,
+    #[cfg(windows)]
+    RenderFailed(String),
     Shutdown,
 }
 
@@ -486,12 +491,34 @@ unsafe impl Sync for Handle {}
 struct RenderCtx(*mut mpv_render_context);
 unsafe impl Send for RenderCtx {}
 
-/// A rendered video frame (BGRA, alpha forced to 255).
+/// A rendered picture. Software rendering supplies full BGRA pixels;
+/// D3D11 supplies a shared GPU image and, optionally, a small analysis sample.
 pub struct VideoFrame {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+    pub sample_size: (u32, u32),
+    #[cfg(windows)]
+    image: Option<Arc<gpui_kit::RenderImage>>,
     pub picture_serial: u64,
+}
+
+impl VideoFrame {
+    pub fn into_image(self) -> Option<Arc<gpui_kit::RenderImage>> {
+        #[cfg(windows)]
+        if let Some(image) = self.image {
+            return Some(image);
+        }
+        let buf = image::RgbaImage::from_raw(self.width, self.height, self.data)?;
+        Some(Arc::new(gpui_kit::RenderImage::new(smallvec::smallvec![image::Frame::new(buf)])))
+    }
+
+    pub fn has_gpu_image(&self) -> bool {
+        #[cfg(windows)]
+        { self.image.is_some() }
+        #[cfg(not(windows))]
+        { false }
+    }
 }
 
 struct RenderShared {
@@ -502,12 +529,16 @@ struct RenderShared {
     presented_frames: AtomicU64,
     stop: AtomicBool,
     force: AtomicBool,
+    analysis_interval_ms: AtomicU64,
 }
 
 pub struct Mpv {
     h: Arc<Handle>,
     render: Arc<RenderShared>,
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
+    gpu_rendering: bool,
+    #[cfg(windows)]
+    compositor: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
 }
 
 unsafe extern "C" fn on_render_update(ctx: *mut c_void) {
@@ -523,7 +554,30 @@ struct Block([u8; 64]);
 
 impl Mpv {
     /// Creates a player. `events` receives property changes and frame notifications.
+    #[cfg(test)]
     pub fn new(options: &[(&str, &str)], events: impl Fn(MpvEvent) + Send + Sync + 'static) -> Result<Arc<Self>> {
+        Self::new_inner(options, #[cfg(windows)] None, events)
+    }
+
+    pub fn new_for_app(
+        options: &[(&str, &str)], cx: &gpui_kit::App, force_software: bool,
+        events: impl Fn(MpvEvent) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>> {
+        #[cfg(not(windows))]
+        let _ = (cx, force_software);
+        Self::new_inner(
+            options,
+            #[cfg(windows)]
+            if force_software { None } else { cx.d3d11_device() },
+            events,
+        )
+    }
+
+    fn new_inner(
+        options: &[(&str, &str)],
+        #[cfg(windows)] compositor: Option<windows::Win32::Graphics::Direct3D11::ID3D11Device>,
+        events: impl Fn(MpvEvent) + Send + Sync + 'static,
+    ) -> Result<Arc<Self>> {
         let (_, f) = lib()?;
         let events = Arc::new(events);
         unsafe {
@@ -552,23 +606,52 @@ impl Mpv {
                 presented_frames: AtomicU64::new(0),
                 stop: AtomicBool::new(false),
                 force: AtomicBool::new(false),
+                analysis_interval_ms: AtomicU64::new(0),
             });
-            // render context
-            let api = CString::new("sw")?;
-            let mut params = [
-                mpv_render_param { kind: RP_API_TYPE, data: api.as_ptr() as *mut c_void },
-                mpv_render_param { kind: 0, data: std::ptr::null_mut() },
-            ];
+            #[cfg(windows)]
+            let mut gpu = compositor.clone()
+                .filter(|_| (f.client_api_version)() >= ((2 << 16) | 6))
+                .and_then(|device| match d3d11::Renderer::new(device) {
+                    Ok(renderer) => Some(renderer),
+                    Err(e) => {
+                        eprintln!("[mpv] D3D11 unavailable: {e}");
+                        None
+                    }
+                });
             let mut rctx: *mut mpv_render_context = std::ptr::null_mut();
-            let rc = (f.rc_create)(&mut rctx, h, params.as_mut_ptr());
-            if rc < 0 {
-                (f.terminate_destroy)(h);
-                return Err(anyhow!("render context: {}", err_str(rc)));
+            #[cfg(windows)]
+            if let Some(renderer) = &gpu {
+                match renderer.create_context(f, h) {
+                    Ok(ctx) => rctx = ctx,
+                    Err(e) => {
+                        eprintln!("[mpv] D3D11 render API unavailable, using software rendering: {e}");
+                        gpu = None;
+                    }
+                }
+            }
+            let gpu_rendering = !rctx.is_null();
+            if !gpu_rendering {
+                let mut params = [
+                    mpv_render_param { kind: RP_API_TYPE, data: c"sw".as_ptr().cast_mut().cast() },
+                    mpv_render_param { kind: 0, data: std::ptr::null_mut() },
+                ];
+                let rc = (f.rc_create)(&mut rctx, h, params.as_mut_ptr());
+                if rc < 0 {
+                    (f.terminate_destroy)(h);
+                    return Err(anyhow!("render context: {}", err_str(rc)));
+                }
             }
             (f.rc_set_update_callback)(rctx, Some(on_render_update), Arc::as_ptr(&render) as *mut c_void);
 
             let handle = Arc::new(Handle(h));
-            let mpv = Arc::new(Mpv { h: handle.clone(), render: render.clone(), threads: Mutex::new(Vec::new()) });
+            let mpv = Arc::new(Mpv {
+                h: handle.clone(), render: render.clone(), threads: Mutex::new(Vec::new()), gpu_rendering,
+                #[cfg(windows)]
+                compositor: if gpu_rendering { compositor } else { None },
+            });
+            if gpu_rendering && options.iter().any(|&(k, v)| k == "hwdec" && v != "no") {
+                mpv.set("hwdec", "d3d11va");
+            }
 
             // event thread
             let ev_handle = handle.clone();
@@ -661,6 +744,38 @@ impl Mpv {
                     let (tw, th) = *r.target.lock();
                     let w = ((tw.max(16) + 15) / 16) * 16;
                     let h = th.max(16);
+                    let mut info = RenderFrameInfo::default();
+                    let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
+                    let info_result = (f.rc_get_info)(rc_ptr.0, param);
+                    let new_picture = if info_result >= 0 {
+                        info.flags & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT) == FRAME_PRESENT
+                    } else {
+                        flags & RENDER_UPDATE_FRAME != 0
+                    };
+                    #[cfg(windows)]
+                    if let Some(renderer) = &mut gpu {
+                        let t0 = std::time::Instant::now();
+                        let result = renderer.render(f, rc_ptr.0, w, h, r.analysis_interval_ms.load(Ordering::Relaxed));
+                        crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
+                        match result {
+                            Ok(Some(mut frame)) => {
+                                crate::perf::add(&crate::perf::MPV_FRAMES, 1);
+                                frame.picture_serial = if new_picture {
+                                    r.presented_frames.fetch_add(1, Ordering::Relaxed) + 1
+                                } else {
+                                    r.presented_frames.load(Ordering::Relaxed)
+                                };
+                                *r.frame.lock() = Some(frame);
+                                frame_cb(MpvEvent::Frame);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                frame_cb(MpvEvent::RenderFailed(e.to_string()));
+                                break;
+                            }
+                        }
+                        continue;
+                    }
                     let stride = w as usize * 4;
                     let bytes = stride * h as usize;
                     let blocks = bytes.div_ceil(64);
@@ -683,9 +798,6 @@ impl Mpv {
                         mpv_render_param { kind: 0, data: std::ptr::null_mut() },
                     ];
                     let t0 = std::time::Instant::now();
-                    let mut info = RenderFrameInfo::default();
-                    let param = mpv_render_param { kind: RP_NEXT_FRAME_INFO, data: (&mut info as *mut RenderFrameInfo).cast() };
-                    let info_result = (f.rc_get_info)(rc_ptr.0, param);
                     let rc = (f.rc_render)(rc_ptr.0, params.as_mut_ptr());
                     crate::perf::add(&crate::perf::MPV_RENDER_US, t0.elapsed().as_micros() as u64);
                     crate::perf::add(&crate::perf::MPV_FRAMES, 1);
@@ -708,19 +820,17 @@ impl Mpv {
                     }
                     // SAFETY: the loop above wrote all `bytes` bytes (bytes is w*h*4, src has w*h pixels)
                     data.set_len(bytes);
-                    // Resizing the window and redrawing subtitles can both
-                    // repaint the last picture while the decoder is stuck.
-                    let new_picture = if info_result >= 0 {
-                        info.flags & (FRAME_PRESENT | FRAME_REDRAW | FRAME_REPEAT) == FRAME_PRESENT
-                    } else {
-                        flags & RENDER_UPDATE_FRAME != 0
-                    };
                     let picture_serial = if new_picture {
                         r.presented_frames.fetch_add(1, Ordering::Relaxed) + 1
                     } else {
                         r.presented_frames.load(Ordering::Relaxed)
                     };
-                    *r.frame.lock() = Some(VideoFrame { width: w, height: h, data, picture_serial });
+                    *r.frame.lock() = Some(VideoFrame {
+                        width: w, height: h, data, sample_size: (w, h),
+                        #[cfg(windows)]
+                        image: None,
+                        picture_serial,
+                    });
                     frame_cb(MpvEvent::Frame);
                 }
                 (f.rc_free)(rc_ptr.0);
@@ -728,6 +838,20 @@ impl Mpv {
             mpv.threads.lock().extend([t1, t2]);
             Ok(mpv)
         }
+    }
+
+    /// Decoder preference suitable for the currently active render backend.
+    pub fn hwdec(&self, enabled: bool) -> &'static str {
+        if !enabled { "no" } else if self.gpu_rendering { "d3d11va" } else { "auto-copy" }
+    }
+
+    #[cfg(windows)]
+    pub fn compositor_changed(&self, cx: &gpui_kit::App) -> bool {
+        self.gpu_rendering && self.compositor != cx.d3d11_device()
+    }
+
+    pub fn set_analysis_interval(&self, ms: u64) {
+        self.render.analysis_interval_ms.store(ms, Ordering::Relaxed);
     }
 
     /// Sets the size frames are rendered at (physical pixels).

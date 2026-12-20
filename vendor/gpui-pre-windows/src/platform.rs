@@ -520,6 +520,11 @@ fn encode_restart_arguments(arguments: &[OsString]) -> OsString {
 }
 
 impl Platform for WindowsPlatform {
+    // Stream Tube patch: expose the compositor device for shared video textures.
+    fn d3d11_device(&self) -> Option<ID3D11Device> {
+        self.inner.state.directx_devices.borrow().as_ref().map(|d| d.device.clone())
+    }
+
     fn platform_info(&self) -> gpui::PlatformInfo {
         gpui::PlatformInfo {
             os: gpui::OperatingSystem::Windows,
