@@ -842,7 +842,7 @@ impl Mpv {
 
     /// Decoder preference suitable for the currently active render backend.
     pub fn hwdec(&self, enabled: bool) -> &'static str {
-        if !enabled { "no" } else if self.gpu_rendering { "d3d11va" } else { "auto-copy" }
+        if !enabled { "no" } else if self.gpu_rendering { "d3d11va" } else { "vaapi-copy,auto-copy" }
     }
 
     #[cfg(windows)]
