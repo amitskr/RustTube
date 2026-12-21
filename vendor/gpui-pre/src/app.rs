@@ -2024,6 +2024,12 @@ impl App {
         self.platform.platform_info()
     }
 
+    /// The device used to composite Windows windows, if initialized.
+    #[cfg(windows)]
+    pub fn d3d11_device(&self) -> Option<windows::Win32::Graphics::Direct3D11::ID3D11Device> {
+        self.platform.d3d11_device()
+    }
+
     /// Returns the file URL of the executable with the specified name in the application bundle
     pub fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf> {
         self.platform.path_for_auxiliary_executable(name)

@@ -384,7 +384,9 @@ impl DirectXRenderer {
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
                     self.draw_polychrome_sprites(texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(
+                    &scene.surfaces[range.clone()], scene.polychrome_sprites.len() + range.start,
+                ),
             }
             .with_context(|| {
                 format!(
@@ -569,11 +571,17 @@ impl DirectXRenderer {
             )?;
         }
 
-        if !scene.polychrome_sprites.is_empty() {
+        if !scene.surfaces.is_empty() {
+            // The same sprite shader clips, scales and composites the shared video
+            // textures, with normal draw ordering and no intermediate atlas upload.
+            let mut sprites = scene.polychrome_sprites.clone();
+            sprites.extend(scene.surfaces.iter().map(|surface| surface.sprite));
             self.pipelines.poly_sprites.update_buffer(
-                &devices.device,
-                &devices.device_context,
-                &scene.polychrome_sprites,
+                &devices.device, &devices.device_context, &sprites,
+            )?;
+        } else if !scene.polychrome_sprites.is_empty() {
+            self.pipelines.poly_sprites.update_buffer(
+                &devices.device, &devices.device_context, &scene.polychrome_sprites,
             )?;
         }
 
@@ -813,9 +821,32 @@ impl DirectXRenderer {
         )
     }
 
-    fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
-        if surfaces.is_empty() {
-            return Ok(());
+    // Stream Tube patch: composite a shared D3D11 picture in normal scene order.
+    fn draw_surfaces(&mut self, surfaces: &[PaintSurface], start: usize) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        for (index, surface) in surfaces.iter().enumerate() {
+            // After a device reset, stale scenes can still refer to the old device.
+            if surface.image.device != devices.device {
+                continue;
+            }
+            let Some(_guard) = D3D11TextureGuard::acquire(&surface.image.mutex, 5)? else {
+                continue;
+            };
+            let result = self.pipelines.poly_sprites.draw_range_with_texture(
+                &devices.device_context,
+                &[Some(surface.image.view.clone())],
+                self.globals.batch_params_buffer.as_ref().context("batch params buffer missing")?,
+                slice::from_ref(&self.globals.sampler),
+                (start + index) as u32,
+                1,
+            );
+            // Unbind before handing ownership back to the video device.
+            unsafe {
+                devices.device_context.VSSetShaderResources(0, Some(&[None]));
+                devices.device_context.PSSetShaderResources(0, Some(&[None]));
+                devices.device_context.Flush();
+            }
+            result?;
         }
         Ok(())
     }

@@ -18,6 +18,8 @@ const DELAY: Duration = Duration::from_millis(650);
 
 pub struct Preview {
     mpv: Option<Arc<Mpv>>,
+    force_software_renderer: bool,
+    engine_generation: u64,
     /// video being previewed (or about to be)
     pub id: Option<String>,
     pub frame: Option<Arc<RenderImage>>,
@@ -48,7 +50,7 @@ pub struct PreviewSlot(pub Rc<Cell<Option<Bounds<Pixels>>>>);
 impl Global for PreviewSlot {}
 
 pub fn init(cx: &mut App) {
-    let e = cx.new(|_| Preview { mpv: None, id: None, frame: None, old: Vec::new(), serial: 0, pos: 0.0, dur: 0.0, ready: false });
+    let e = cx.new(|_| Preview { mpv: None, force_software_renderer: false, engine_generation: 0, id: None, frame: None, old: Vec::new(), serial: 0, pos: 0.0, dur: 0.0, ready: false });
     cx.set_global(PreviewHandle(e));
     cx.set_global(PreviewSlot::default());
 }
@@ -142,6 +144,7 @@ pub fn stop(cx: &mut App) {
             preview(cx).update(cx, |p, _| {
                 if p.serial == serial {
                     if let Some(m) = p.mpv.take() {
+                        p.engine_generation += 1;
                         // shutting mpv down waits for its threads; keep that off the UI thread
                         std::thread::spawn(move || drop(m));
                     }
@@ -194,7 +197,7 @@ impl Preview {
         let proxy = store::settings_snapshot().proxy.clone();
         let mut opts: Vec<(&str, &str)> = vec![
             ("vo", "libmpv"),
-            ("hwdec", "no"),
+            ("hwdec", if cfg!(windows) && store::settings_snapshot().hwdec && !self.force_software_renderer { "auto-copy" } else { "no" }),
             ("mute", "yes"),
             ("aid", "no"),
             ("sid", "no"),
@@ -217,12 +220,19 @@ impl Preview {
         if store::mpv_http_proxy(&proxy) {
             opts.push(("http-proxy", proxy.as_str()));
         }
-        let m = Mpv::new(&opts, move |ev| {
+        let m = Mpv::new_for_app(&opts, cx, self.force_software_renderer, move |ev| {
             let _ = tx.unbounded_send(ev);
         })
         .ok()?;
+        // The small software preview previously decoded on the CPU. Enable
+        // hardware decode only when its output can stay in GPU memory.
+        if m.hwdec(true) != "d3d11va" {
+            m.set("hwdec", "no");
+        }
         m.set_render_size(640, 360);
         self.mpv = Some(m.clone());
+        self.engine_generation += 1;
+        let generation = self.engine_generation;
         cx.spawn(async move |this, cx| {
             use futures::StreamExt;
             let mut rx = rx;
@@ -234,18 +244,32 @@ impl Preview {
                         MpvEvent::Frame => frame = true,
                         MpvEvent::PlaybackRestart => started = true,
                         MpvEvent::Shutdown => return,
+                        #[cfg(windows)]
+                        MpvEvent::RenderFailed(error) => {
+                            eprintln!("[preview] D3D11 renderer failed: {error}");
+                            let _ = this.update(cx, |p, cx| {
+                                if p.engine_generation == generation {
+                                    p.recover_renderer(cx);
+                                }
+                            });
+                            return;
+                        }
                         _ => {}
                     }
                 }
                 let ok = this.update(cx, |p, cx| {
+                    if p.engine_generation != generation {
+                        return false;
+                    }
                     if started {
                         p.ready = p.id.is_some();
                     }
                     if frame {
                         p.on_frame(cx);
                     }
+                    true
                 });
-                if ok.is_err() {
+                if !ok.unwrap_or(false) {
                     break;
                 }
             }
@@ -279,8 +303,23 @@ impl Preview {
             .or_else(|_| m.command(&["loadfile", &src, "replace", "pause=no"]));
     }
 
+    #[cfg(windows)]
+    fn recover_renderer(&mut self, cx: &mut Context<Self>) {
+        self.force_software_renderer = true;
+        self.engine_generation += 1;
+        self.clear(cx);
+        self.mpv = None;
+        self.id = None;
+        cx.emit(PreviewEvent::TargetChanged);
+    }
+
     fn on_frame(&mut self, cx: &mut Context<Self>) {
         let Some(m) = &self.mpv else { return };
+        #[cfg(windows)]
+        if m.compositor_changed(cx) {
+            self.recover_renderer(cx);
+            return;
+        }
         let Some(f) = m.take_frame() else { return };
         if !self.ready {
             // a late frame of the previous video
@@ -291,8 +330,7 @@ impl Preview {
         if self.id.is_none() {
             return;
         }
-        let Some(buf) = image::RgbaImage::from_raw(f.width, f.height, f.data) else { return };
-        let img = Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(buf)]));
+        let Some(img) = f.into_image() else { return };
         let first = self.frame.is_none();
         if let Some(old) = self.frame.replace(img) {
             self.old.push(old);

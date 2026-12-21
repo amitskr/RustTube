@@ -29,3 +29,9 @@ release the loop consumed as a GPUI mouse up.
 
 Every change is marked with "Stream Tube patch". Drop this folder and the
 `[patch.crates-io]` entry in `Cargo.toml` once upstream handles bidi text and touchscreen scrolling.
+
+Windows GPU-resident video composition (Stream Tube patch): platform.rs
+exposes the compositor device, and directx_renderer.rs samples shared
+D3D11 images in normal scene order through the existing polychrome sprite
+shader. Keyed mutex ownership is held during drawing and released after
+unbinding the texture. No video image enters the sprite atlas in this path.

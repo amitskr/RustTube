@@ -21,3 +21,11 @@ position put the end of the text on the first line. When such a line is wider th
 wrap width, `layout_wrapped_line` now wraps it in logical order (UAX #14 break
 opportunities, honouring `max_lines`), shapes every line on its own and joins them with
 wrap boundaries. Test: `right_to_left_lines_wrap_in_logical_order`.
+
+Windows GPU-resident playback uses the platform's D3D11 device accessor and
+a Windows-only texture-backed RenderImage. PaintSurface retains the shared
+image while scenes are cached or replayed. Window::paint_image reuses its
+normal sprite geometry and clipping for GPU images, without inserting them in
+the CPU-backed sprite atlas. The Windows compositor samples the shared texture
+directly. See the corresponding patch in gpui-pre-windows and
+docs/windows-gpu-playback.md.

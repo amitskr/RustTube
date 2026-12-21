@@ -5324,18 +5324,37 @@ impl Window {
             frame_index,
         };
 
-        let tile = self
-            .sprite_atlas
-            .get_or_insert_with(params.into(), &mut || {
-                Ok(Some((
-                    data.size(frame_index),
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
-            })?
-            .expect("Callback above only returns Some");
+        // Stream Tube patch: paint a D3D11 image without an atlas upload.
+        #[cfg(windows)]
+        let gpu = data.d3d11_image().cloned();
+        #[cfg(windows)]
+        let gpu_tile = gpu.as_ref().map(|image| AtlasTile {
+            texture_id: crate::AtlasTextureId {
+                index: 0,
+                kind: crate::AtlasTextureKind::Polychrome,
+            },
+            tile_id: crate::TileId(0),
+            padding: 0,
+            bounds: Bounds::new(point(DevicePixels(0), DevicePixels(0)), image.size),
+        });
+        #[cfg(not(windows))]
+        let gpu_tile: Option<AtlasTile> = None;
+
+        let tile = if let Some(tile) = gpu_tile {
+            tile
+        } else {
+            self.sprite_atlas
+                .get_or_insert_with(params.into(), &mut || {
+                    Ok(Some((
+                        data.size(frame_index),
+                        Cow::Borrowed(
+                            data.as_bytes(frame_index)
+                                .expect("It's the caller's job to pass a valid frame index"),
+                        ),
+                    )))
+                })?
+                .expect("Callback above only returns Some")
+        };
 
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
@@ -5385,7 +5404,7 @@ impl Window {
             .scale(self.scale_factor());
         let opacity = self.element_opacity();
 
-        self.next_frame.scene.insert_primitive(PolychromeSprite {
+        let sprite = PolychromeSprite {
             order: 0,
             pad: 0,
             grayscale: grayscale.into(),
@@ -5394,7 +5413,19 @@ impl Window {
             corner_radii,
             tile: sub_tile,
             opacity,
-        });
+        };
+        #[cfg(windows)]
+        if let Some(image) = gpu {
+            self.next_frame.scene.insert_primitive(crate::PaintSurface {
+                order: 0,
+                bounds: sprite.bounds,
+                content_mask: sprite.content_mask,
+                image,
+                sprite,
+            });
+            return Ok(());
+        }
+        self.next_frame.scene.insert_primitive(sprite);
         Ok(())
     }
 
@@ -5423,6 +5454,10 @@ impl Window {
 
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
+        #[cfg(windows)]
+        if data.d3d11_image().is_some() {
+            return Ok(());
+        }
         for frame_index in 0..data.frame_count() {
             let params = RenderImageParams {
                 image_id: data.id,
