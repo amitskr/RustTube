@@ -114,6 +114,7 @@ goes through libmpv, so it starts fast and scrolls smoothly even with big feeds.
 - Save a transcript as plain text (.txt) or timestamped subtitles (.srt) from the Download menu. A single caption track downloads immediately. If several tracks are available, choose the language; automatically generated tracks are labeled in the picker.
 - Without yt-dlp it falls back to the built-in downloader (360p/720p or audio)
 - yt-dlp and FFmpeg can be fetched from inside the app, on Windows and Linux (*Settings → Downloads*), with a progress bar, so nothing has to be installed by hand
+- [yt-dlp-rs](https://github.com/hakergeniusz/yt-dlp-rs), a standalone Rust replacement for yt-dlp with no Python dependency, is also detected as a backend (next to the app, in the data folder or on `PATH`), or point *Settings → Backend & network → yt-dlp path* at it explicitly
 
 **Open from the browser**
 - The [Stream Tube userscript](userscript/stream-tube.user.js) adds an *Open in Stream Tube* button to youtube.com (or press Alt+S). The video continues in the app from where you were. Install it with Tampermonkey or Violentmonkey; it can also send every video to the app by itself
@@ -296,8 +297,8 @@ You need:
   - Windows: download a `mpv-dev-x86_64` archive from [shinchiro's mpv builds](https://github.com/shinchiro/mpv-winbuild-cmake/releases) and put `libmpv-2.dll` in `third_party/mpv/`.
   - Linux: install `libmpv2` / `mpv-libs`.
 - **yt-dlp** (optional, recommended) — on your `PATH`, or point to it in
-  *Settings → Backend & network*. It's used for downloads and as a fallback when
-  the built-in extractor can't get a stream.
+  *Settings → Backend & network*. [yt-dlp-rs](https://github.com/hakergeniusz/yt-dlp-rs)
+  is accepted as a pure-Rust drop-in alternative at the same path.
 
 Then:
 
