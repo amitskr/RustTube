@@ -1178,23 +1178,29 @@ fn find_ytdlp(custom: &str) -> Option<String> {
         candidates.push(custom.to_string());
     }
     // bundled next to the app (installer) or kept in the data folder
-    let exe = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
-    if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
-        let p = d.join(exe);
+    let exes: &[&str] = if cfg!(windows) {
+        &["yt-dlp.exe", "yt-dlp-rs.exe"]
+    } else {
+        &["yt-dlp", "yt-dlp-rs"]
+    };
+    for exe in exes {
+        if let Some(d) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.to_path_buf())) {
+            let p = d.join(exe);
+            if p.is_file() {
+                candidates.push(p.to_string_lossy().into_owned());
+            }
+        }
+        let p = crate::store::data_dir().join(exe);
         if p.is_file() {
             candidates.push(p.to_string_lossy().into_owned());
         }
+        #[cfg(target_os = "macos")]
+        {
+            candidates.push(format!("/opt/homebrew/bin/{exe}"));
+            candidates.push(format!("/usr/local/bin/{exe}"));
+        }
+        candidates.push((*exe).to_string());
     }
-    let p = crate::store::data_dir().join(exe);
-    if p.is_file() {
-        candidates.push(p.to_string_lossy().into_owned());
-    }
-    #[cfg(target_os = "macos")]
-    {
-        candidates.push("/opt/homebrew/bin/yt-dlp".into());
-        candidates.push("/usr/local/bin/yt-dlp".into());
-    }
-    candidates.push("yt-dlp".into());
     for c in candidates {
         let mut cmd = Command::new(&c);
         cmd.arg("--version");
