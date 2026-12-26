@@ -13,7 +13,7 @@ mod links;
 mod locale;
 #[cfg(windows)]
 mod media_controls;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod media_session;
 #[cfg(target_os = "linux")]
 mod mpris;
@@ -23,6 +23,7 @@ mod perf;
 mod player;
 mod recommend;
 mod store;
+mod taskbar_progress;
 #[cfg(windows)]
 mod tray;
 mod ui;
@@ -126,6 +127,9 @@ fn main() {
     }
     store::init();
     api::web::sweep_cookie_files();
+    if store::settings_snapshot().start_with_windows {
+        store::sync_autostart();
+    }
     perf::mark("store");
     display::choose();
     perf::mark("display");
@@ -160,6 +164,9 @@ fn main() {
                     ..Default::default()
                 }),
                 window_min_size: Some(size(px(720.), px(480.))),
+                // the app draws its own title bar; KDE added a second one (#664)
+                #[cfg(target_os = "linux")]
+                window_decorations: Some(WindowDecorations::Client),
                 // GPUI draws an inactive window at most ~30 times a second by default, so a
                 // 60 fps video watched next to another app ran at half rate; frames are only
                 // drawn when something changed, so an idle background window still costs nothing
@@ -178,6 +185,7 @@ fn main() {
                 mpris::init(cx);
                 #[cfg(target_os = "macos")]
                 now_playing::init(cx);
+                taskbar_progress::init(window, cx);
                 let app = cx.new(|cx| ui::app::AppView::new(window, cx));
                 cx.new(|_| ui::app::Shell::new(app))
             })

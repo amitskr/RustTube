@@ -1,9 +1,9 @@
 ; RustTube installer (Inno Setup 6)
-; Build:  ISCC.exe /DAppVersion=1.4.1 installer\streamtube.iss
+; Build:  ISCC.exe /DAppVersion=1.4.2 installer\streamtube.iss
 ; Needs a release build in target\release and libmpv-2.dll in third_party\mpv.
 
 #ifndef AppVersion
-  #define AppVersion "1.4.1"
+  #define AppVersion "1.4.2"
 #endif
 #define AppName "RustTube"
 #define AppExe "rusttube.exe"

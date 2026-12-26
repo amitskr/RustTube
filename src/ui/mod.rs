@@ -330,7 +330,7 @@ pub fn spinner(cx: &App) -> impl IntoElement {
                 .text_color(p.text2)
                 .with_animation(
                     "spin",
-                    Animation::new(std::time::Duration::from_millis(900)).repeat(),
+                    Animation::new(std::time::Duration::from_millis(900)).repeat().with_max_fps(20.0),
                     |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
                 ),
         )
@@ -437,7 +437,7 @@ pub fn avatar(url: Option<&str>, size: Pixels, name: &str, cx: &App) -> AnyEleme
         return div().size(size).flex_none().into_any_element();
     }
     match url {
-        Some(u) if !u.is_empty() => img(SharedString::from(crate::api::json::limit_avatar(u)))
+        Some(u) if !u.is_empty() => img(SharedString::from(crate::api::json::limit_avatar(u))).lazy()
             .size(size)
             .flex_none()
             .rounded_full()

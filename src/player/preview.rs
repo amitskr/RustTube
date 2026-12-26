@@ -197,7 +197,7 @@ impl Preview {
         let proxy = store::settings_snapshot().proxy.clone();
         let mut opts: Vec<(&str, &str)> = vec![
             ("vo", "libmpv"),
-            ("hwdec", if cfg!(windows) && store::settings_snapshot().hwdec && !self.force_software_renderer { "auto-copy" } else { "no" }),
+            ("hwdec", if cfg!(windows) && store::hwdec_value(&store::settings_snapshot().hwdec) != "no" && !self.force_software_renderer { "auto-copy" } else { "no" }),
             ("mute", "yes"),
             ("aid", "no"),
             ("sid", "no"),
@@ -226,7 +226,7 @@ impl Preview {
         .ok()?;
         // The small software preview previously decoded on the CPU. Enable
         // hardware decode only when its output can stay in GPU memory.
-        if m.hwdec(true) != "d3d11va" {
+        if m.hwdec("auto-copy") != "d3d11va" {
             m.set("hwdec", "no");
         }
         m.set_render_size(640, 360);

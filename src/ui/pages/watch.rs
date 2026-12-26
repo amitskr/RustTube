@@ -30,6 +30,7 @@ struct LiveChat {
 }
 
 const CHAT_KEEP: usize = 250;
+const MAX_RELATED_PAGES: u8 = 12;
 
 /// A comment or reply being written (the Shorts panel uses it too).
 pub(crate) struct CommentDraft {
@@ -44,16 +45,17 @@ pub struct WatchPage {
     id: String,
     player: Entity<Player>,
     playlist_id: Option<String>,
-    info: Load<WatchInfo>,
+    info: Load<Arc<WatchInfo>>,
     votes: Option<Votes>,
     /// the like state when the counts were fetched, already part of them
     counted_rating: i8,
     /// the like or dislike just clicked and a count of clicks, for its animation
     rating_pop: (i8, u64),
     desc_expanded: bool,
-    comments: Option<Load<CommentPage>>,
+    comments: Option<Load<Arc<CommentPage>>>,
     comments_more_loading: bool,
     comments_generation: u64,
+    comment_layout: std::rc::Rc<std::cell::RefCell<CommentLayoutCache>>,
     comment_draft: Option<CommentDraft>,
     sending_reactions: HashSet<String>,
     comment_sort_new: bool,
@@ -70,6 +72,8 @@ pub struct WatchPage {
     timed_shown: usize,
     replies: HashMap<String, Load<(Vec<Comment>, Option<String>)>>,
     related_more_loading: bool,
+    related_pages: u8,
+    last_auto_load_offset: Option<f32>,
     scroll: ScrollHandle,
     local_playlist: Option<(i64, String, Vec<VideoItem>)>,
     /// the queue list; it opens scrolled to the video playing (each video is a
@@ -88,6 +92,48 @@ pub struct WatchPage {
 
 /// The chapters panel beside the player is open (toggled from the player's
 /// chapter title or the description; closed again for each new video).
+#[derive(Default)]
+struct CommentLayoutCache {
+    generation: u64,
+    list_top: Option<f32>,
+    heights: Vec<f32>,
+}
+fn comment_window(count: usize, heights: &[f32], list_top: Option<f32>, vp_top: f32, vp_bottom: f32) -> (usize, usize, f32, f32) {
+    const EST_COMMENT_H: f32 = 110.0;
+    const COMMENT_OVERSCAN: f32 = 800.0;
+    if count == 0 {
+        return (0, 0, 0.0, 0.0);
+    }
+    let Some(top0) = list_top.filter(|_| vp_bottom > vp_top) else {
+        let end = count.min(24);
+        let bottom_h: f32 = (end..count).map(|i| heights.get(i).copied().filter(|&h| h > 0.0).unwrap_or(EST_COMMENT_H)).sum();
+        return (0, end, 0.0, bottom_h);
+    };
+    let min_y = vp_top - COMMENT_OVERSCAN;
+    let max_y = vp_bottom + COMMENT_OVERSCAN;
+    let mut start = 0usize;
+    let mut end = 0usize;
+    let mut top_h = 0.0f32;
+    let mut bottom_h = 0.0f32;
+    let mut y = top0;
+    let mut in_view = false;
+    for i in 0..count {
+        let h = heights.get(i).copied().filter(|&v| v > 0.0).unwrap_or(EST_COMMENT_H);
+        let y_end = y + h;
+        if !in_view && y_end < min_y {
+            top_h += h;
+            start = i + 1;
+            end = start;
+        } else if y <= max_y {
+            in_view = true;
+            end = i + 1;
+        } else {
+            bottom_h += h;
+        }
+        y = y_end;
+    }
+    (start, end, top_h, bottom_h)
+}
 static CHAPTERS_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn toggle_chapters(cx: &mut App) {
@@ -110,6 +156,10 @@ fn jump_to(t: f64, window: &mut Window, cx: &mut App) {
 }
 
 impl WatchPage {
+    pub(crate) fn scroll_to(&self, y: Pixels) {
+        self.scroll.set_offset(point(px(0.), y));
+    }
+
     /// Live tests: (one column, comments open, comments loaded, related loaded).
     #[cfg(test)]
     pub(crate) fn narrow_state(&self) -> (bool, bool, usize, usize) {
@@ -200,6 +250,7 @@ impl WatchPage {
             comments: None,
             comments_more_loading: false,
             comments_generation: 0,
+            comment_layout: Default::default(),
             comment_draft: None,
             sending_reactions: HashSet::new(),
             comment_sort_new: false,
@@ -210,6 +261,8 @@ impl WatchPage {
             timed_shown: 0,
             replies: HashMap::new(),
             related_more_loading: false,
+            related_pages: 0,
+            last_auto_load_offset: None,
             scroll: ScrollHandle::new(),
             local_playlist,
             queue_scroll,
@@ -587,7 +640,7 @@ impl WatchPage {
                             crate::ui::music::note_playlist_title(&pid, &list.title, cx);
                         }
                         crate::ui::app::remember_title(&w.id, &w.title);
-                        this.info = Load::Ready(w);
+                        this.info = Load::Ready(Arc::new(w));
                         if has_chat {
                             this.start_chat(cx);
                         }
@@ -705,6 +758,7 @@ impl WatchPage {
                 match (res, append) {
                     (Ok(page), true) => {
                         if let Some(Load::Ready(c)) = this.comments.as_mut() {
+                            let c = Arc::make_mut(c);
                             c.comments.extend(page.comments);
                             c.continuation = page.continuation;
                         }
@@ -715,12 +769,12 @@ impl WatchPage {
                                 (page.sort_top_token, page.sort_new_token) = w.comments_sort.clone();
                             }
                         }
-                        this.comments = Some(Load::Ready(page))
+                        this.comments = Some(Load::Ready(Arc::new(page)))
                     }
                     (Err(e), false) => this.comments = Some(Load::Error(e.to_string())),
                     (Err(_), true) => {
                         if let Some(Load::Ready(c)) = this.comments.as_mut() {
-                            c.continuation = None;
+                            Arc::make_mut(c).continuation = None;
                         }
                     }
                 }
@@ -767,10 +821,11 @@ impl WatchPage {
             let _ = this.update(cx, |this, cx| {
                 this.related_more_loading = false;
                 if let (Ok(p), Some(w)) = (res, this.info.ready_mut()) {
+                    let w = Arc::make_mut(w);
                     w.related.extend(p.items);
                     w.related_continuation = p.continuation;
                 } else if let Some(w) = this.info.ready_mut() {
-                    w.related_continuation = None;
+                    Arc::make_mut(w).related_continuation = None;
                 }
                 cx.notify();
             });
@@ -807,6 +862,7 @@ impl WatchPage {
             w.title.clone()
         };
         let v_dl = video_item.clone();
+        let download_state = crate::downloads::video_state(&v_dl.id, cx);
         let v_save = video_item.clone();
         let v_more = video_item.clone();
         let share_id = w.id.clone();
@@ -862,7 +918,7 @@ impl WatchPage {
                                                     .text_color(p.text)
                                                     .child(gpui_kit::base::SelectableText::new(SharedString::from(format!("w-chan-name-{}", w.id)), w.channel.name.clone())),
                                             )
-                                            .when_some(w.channel.subscribers_text.clone().filter(|_| !store::settings_snapshot().hide_subscriber_counts), |d, t| d.child(div().text_xs().text_color(p.text2).child(t))),
+                                            .when_some(w.channel.subscribers_text.clone().filter(|_| !s.hide_subscriber_counts), |d, t| d.child(div().text_xs().text_color(p.text2).child(t))),
                                     ),
                             )
                             .child(div().ml_3().child(subscribe_button("w-sub".into(), &channel, subscribed, cx))),
@@ -947,8 +1003,8 @@ impl WatchPage {
                             }))
                             .child(pill(
                                 "w-dl",
-                                Some(if crate::downloads::video_state(&v_dl.id, cx) == Some(true) { "check" } else { "download" }),
-                                match crate::downloads::video_state(&v_dl.id, cx) {
+                                Some(if download_state == Some(true) { "check" } else { "download" }),
+                                match download_state {
                                     Some(true) => "Downloaded",
                                     Some(false) => "Downloading…",
                                     None => "Download",
@@ -1163,7 +1219,7 @@ impl WatchPage {
                         c.likes = if liked { &c.actions.liked_count } else { &c.actions.unliked_count }.clone();
                     };
                     if let Some(Load::Ready(page)) = this.comments.as_mut() {
-                        page.comments.iter_mut().filter(|c| c.id == id).for_each(update);
+                        Arc::make_mut(page).comments.iter_mut().filter(|c| c.id == id).for_each(update);
                     }
                     for replies in this.replies.values_mut() {
                         if let Load::Ready((list, _)) = replies {
@@ -1537,9 +1593,66 @@ impl WatchPage {
                 );
             }
         } else {
-            for c in &data.comments {
-                col = col.child(self.render_comment(c, false, cx));
+            let count = data.comments.len();
+            let vp = self.scroll.bounds();
+            let vp_top: f32 = vp.origin.y.into();
+            let vp_bottom = vp_top + f32::from(vp.size.height);
+            let (start, end, top_h, bottom_h) = {
+                let mut cache = self.comment_layout.borrow_mut();
+                if cache.generation != self.comments_generation || cache.heights.len() > count {
+                    cache.generation = self.comments_generation;
+                    cache.list_top = None;
+                    cache.heights.clear();
+                }
+                if cache.heights.len() < count {
+                    cache.heights.resize(count, 0.0);
+                }
+                comment_window(count, &cache.heights, cache.list_top, vp_top, vp_bottom)
+            };
+            let list_cache = self.comment_layout.clone();
+            let generation = self.comments_generation;
+            let mut list_col = div().flex().flex_col().relative().child(
+                canvas(
+                    move |b, _, _| {
+                        let mut c = list_cache.borrow_mut();
+                        if c.generation == generation {
+                            c.list_top = Some(b.origin.y.into());
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .size_full(),
+            );
+            if top_h > 0.0 {
+                list_col = list_col.child(div().h(px(top_h)));
             }
+            for i in start..end {
+                let item_cache = self.comment_layout.clone();
+                list_col = list_col.child(
+                    div()
+                        .relative()
+                        .pb_6()
+                        .child(self.render_comment(&data.comments[i], false, cx))
+                        .child(
+                            canvas(
+                                move |b, _, _| {
+                                    let mut c = item_cache.borrow_mut();
+                                    if c.generation == generation && i < c.heights.len() {
+                                        c.heights[i] = b.size.height.into();
+                                    }
+                                },
+                                |_, _, _, _| {},
+                            )
+                            .absolute()
+                            .size_full(),
+                        ),
+                );
+            }
+            if bottom_h > 0.0 {
+                list_col = list_col.child(div().h(px(bottom_h)));
+            }
+            col = col.child(list_col);
         }
         if data.continuation.is_some() && self.comments_more_loading {
             col = col.child(spinner(cx));
@@ -2108,20 +2221,29 @@ impl Render for WatchPage {
         let settings = store::settings_snapshot();
         let theater = settings.theater_mode;
         // infinite scroll: comments, then related
-        if near_bottom(&self.scroll, 600.0) {
+        let offset: f32 = self.scroll.offset().y.into();
+        let scrolled_since_load = self.last_auto_load_offset.is_none_or(|y| (offset - y).abs() > 80.0);
+        if scrolled_since_load && near_bottom(&self.scroll, 600.0) {
             // folded comments don't load more: Up Next is what's at the bottom then
             let comments_shown = !self.narrow || self.comments_open;
+            let mut started = false;
             if let (Some(Load::Ready(c)), true) = (&self.comments, comments_shown) {
                 if let (Some(tok), false) = (c.continuation.clone(), self.comments_more_loading) {
                     self.comments_more_loading = true;
+                    started = true;
                     let t = tok.clone();
                     cx.defer_in_entity(move |this, cx| this.load_comments(t, true, cx));
                 }
             }
             let has_rel = self.info.ready().map(|w| w.related_continuation.is_some()).unwrap_or(false);
-            if has_rel && !self.related_more_loading {
+            if has_rel && !self.related_more_loading && self.related_pages < MAX_RELATED_PAGES {
                 self.related_more_loading = true;
+                self.related_pages += 1;
+                started = true;
                 cx.defer_in_entity(|this, cx| this.load_more_related(cx));
+            }
+            if started {
+                self.last_auto_load_offset = Some(offset);
             }
         }
         if ui.fullscreen {
@@ -2240,6 +2362,8 @@ impl Render for WatchPage {
             .flex_none()
             .when(theater, |d| d.bg(black()))
             .when(!theater, |d| d.rounded_xl().overflow_hidden())
+            .relative()
+            .child(crate::ui::slot::scroll_probe())
             .when(full_height, |d| d.w_full().h_full())
             .when_some(glow, |d, color| {
                 d.shadow(vec![BoxShadow { color, offset: point(px(0.), px(0.)), blur_radius: px(90.), spread_radius: px(12.), inset: false }])

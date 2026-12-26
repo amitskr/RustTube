@@ -716,9 +716,30 @@ fn sign_in_command(exe: &std::path::Path, profile: &std::path::Path) -> std::pro
     #[cfg(target_os = "macos")]
     cmd.arg("--use-mock-keychain");
     if let Some(p) = crate::store::proxy_setting() {
-        cmd.arg(format!("--proxy-server={p}"));
+        cmd.arg(format!("--proxy-server={}", proxy_without_login(&p)));
     }
     cmd
+}
+
+/// Chrome refuses a proxy address with a user name and password in it, and asks for
+/// them in the window instead (#676).
+fn proxy_without_login(proxy: &str) -> String {
+    let proxy = proxy.trim();
+    let (scheme, rest) = proxy.split_once("://").map_or(("", proxy), |(s, r)| (s, r));
+    let host = rest.split('/').next().unwrap_or(rest);
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    if scheme.is_empty() { host.to_string() } else { format!("{scheme}://{host}") }
+}
+
+#[cfg(test)]
+mod proxy_tests {
+    #[test]
+    fn the_browser_gets_the_proxy_without_its_login() {
+        let f = super::proxy_without_login;
+        assert_eq!(f("http://user:p@ss@10.0.0.1:9788"), "http://10.0.0.1:9788");
+        assert_eq!(f("socks5://127.0.0.1:1080/"), "socks5://127.0.0.1:1080");
+        assert_eq!(f("user:pass@proxy.example:80"), "proxy.example:80");
+    }
 }
 
 fn profile_in_use(profile: &std::path::Path) -> bool {

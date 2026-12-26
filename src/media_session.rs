@@ -1,6 +1,7 @@
-//! What the system media controls show and send, for Linux MPRIS (`mpris`) and
-//! macOS Now Playing (`now_playing`): a snapshot of the active player, the
-//! commands sent back, and following the active player tab.
+//! What the system media controls show and send, for Linux MPRIS (`mpris`),
+//! macOS Now Playing (`now_playing`), and Windows SMTC (`media_controls`): a
+//! snapshot of the active player, the commands sent back, and following the active
+//! player tab.
 use crate::player::controller::{Player, PlayerHandle, player};
 use gpui_kit::{App, Entity, Subscription};
 use std::cell::RefCell;
@@ -15,6 +16,7 @@ const DRIFT: f64 = 1.0;
 pub(crate) enum Command {
     Play,
     Pause,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Toggle,
     Stop,
     Next,
@@ -46,6 +48,7 @@ pub(crate) struct Snapshot {
     /// How fast the position moves: the speed while playing, 0 otherwise.
     pub rate: f64,
     /// The playback speed, also while paused.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub speed: f64,
     pub state: State,
     pub live: bool,

@@ -21,6 +21,24 @@ struct ShortSlide {
     frame: Option<Arc<RenderImage>>,
 }
 
+/// What feeds the list, and so what kind of continuation it has.
+#[derive(Clone, Copy, PartialEq)]
+enum Feed {
+    /// YouTube's own Shorts sequence
+    Reel,
+    Search,
+    /// the Shorts tab of a channel
+    Channel,
+}
+
+/// The Shorts tab a Short is being opened from; the page it opens takes it.
+pub struct ChannelShorts {
+    pub list: Vec<VideoItem>,
+    pub continuation: Option<String>,
+}
+
+impl Global for ChannelShorts {}
+
 pub struct ShortsPage {
     player: Entity<Player>,
     list: Vec<VideoItem>,
@@ -35,8 +53,7 @@ pub struct ShortsPage {
     last_wheel: Instant,
     wheel_used: bool,
     continuation: Option<String>,
-    /// `true` while the reel sequence feeds the list (its continuation is a reel token)
-    reel_feed: bool,
+    feed: Feed,
     /// title / channel / comments token per Short (the feed only carries ids)
     meta: HashMap<String, WatchInfo>,
     show_comments: bool,
@@ -95,7 +112,7 @@ impl ShortsPage {
             last_wheel: Instant::now(),
             wheel_used: false,
             continuation: None,
-            reel_feed: false,
+            feed: Feed::Search,
             meta: HashMap::new(),
             show_comments: false,
             rating_pop: (0, 0),
@@ -108,6 +125,21 @@ impl ShortsPage {
             comments_bounds: Default::default(),
             _sub: sub,
         };
+        let from_channel = cx.has_global::<ChannelShorts>().then(|| cx.remove_global::<ChannelShorts>());
+        if let Some((shorts, idx)) = from_channel.and_then(|c| {
+            let idx = c.list.iter().position(|v| Some(&v.id) == start.as_ref())?;
+            Some((c, idx))
+        }) {
+            s.list = shorts.list;
+            for v in &mut s.list {
+                v.is_short = true;
+            }
+            s.idx = idx;
+            s.continuation = shorts.continuation;
+            s.feed = Feed::Channel;
+            s.loading = false;
+            return s;
+        }
         let cur_playing = player(cx).read(cx).video.clone();
         let initial_id: Option<String> = if let Some(id) = &start {
             let item = match cur_playing {
@@ -175,7 +207,7 @@ impl ShortsPage {
                     }
                 }
                 this.continuation = res.1;
-                this.reel_feed = res.2;
+                this.feed = if res.2 { Feed::Reel } else { Feed::Search };
 
                 cx.notify();
             });
@@ -238,13 +270,14 @@ impl ShortsPage {
     fn load_more_if_needed(&mut self, cx: &mut Context<Self>) {
         if self.idx + 3 >= self.list.len() {
             if let Some(tok) = self.continuation.take() {
-                let reel = self.reel_feed;
+                let feed = self.feed;
                 cx.spawn(async move |this, cx| {
                     let res = blocking(move || {
-                        if reel {
+                        if feed == Feed::Reel {
                             innertube::shorts_feed(Some(&tok), None)
                         } else {
-                            innertube::search_continue(&tok).map(|p| {
+                            let page = if feed == Feed::Channel { innertube::browse_continue(&tok) } else { innertube::search_continue(&tok) };
+                            page.map(|p| {
                                 let items = p
                                     .items
                                     .into_iter()

@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 const FIRST_CHUNK: u64 = 1 << 20; // small first chunk: fast start and seeks
@@ -18,6 +19,20 @@ const FRESH_URL_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
 // Key by the complete signed URL. Keep only immutable VOD playlists here.
 type PlaylistCache = VecDeque<(String, Arc<str>)>;
 static PLAYLISTS: Mutex<PlaylistCache> = Mutex::new(VecDeque::new());
+
+fn cached_playlist(url: &str) -> Option<Arc<str>> {
+    PLAYLISTS
+        .lock()
+        .iter()
+        .find(|(key, _)| key == url)
+        .map(|(_, text)| text.clone())
+}
+
+pub(crate) fn remember_media_playlist(url: &str, text: Arc<str>) {
+    if text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
+        remember_vod_playlist(url, text);
+    }
+}
 
 pub(crate) fn remember_vod_playlist(url: &str, text: Arc<str>) {
     const MAX_BYTES: usize = 8 << 20;
@@ -306,6 +321,21 @@ fn render_caption(raw: &str, auto: bool, srv3_url: Option<&str>) -> Option<(Stri
     }
 }
 
+/// Set when YouTube refused to translate a caption track and the original was served instead.
+static TRANSLATION_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// Whether a caption translation was refused since the last call.
+pub(super) fn take_translation_refused() -> bool {
+    TRANSLATION_REFUSED.swap(false, Ordering::Relaxed)
+}
+
+/// The untranslated version of a caption URL, or None when it asks for no translation.
+fn without_translation(url: &str) -> Option<String> {
+    let (base, query) = url.split_once('?')?;
+    let kept: Vec<&str> = query.split('&').filter(|p| !p.starts_with("tlang=")).collect();
+    (kept.len() < query.split('&').count()).then(|| format!("{base}?{}", kept.join("&")))
+}
+
 type CaptionBody = (Arc<[u8]>, &'static str);
 
 // mpv can probe and reopen the same caption track; keep its ranges consistent. `key` is the
@@ -316,7 +346,19 @@ fn caption_body(key: &str, url: &str, auto: bool, srv3_url: Option<&str>) -> Opt
     if let Some(body) = CACHE.lock().iter().find(|(k, _)| k == key).map(|(_, body)| body.clone()) {
         return Some(body);
     }
-    let raw = crate::api::http::get_bytes(url, &[]).ok()?;
+    let Ok(raw) = crate::api::http::get_bytes(url, &[]) else {
+        // YouTube limits how often it translates (HTTP 429): show the original captions then.
+        let original = without_translation(url)?;
+        let body = caption_body(&format!("{key}#original"), &original, auto, srv3_url.and_then(without_translation).as_deref())?;
+        // mpv opens a track more than once: report it once.
+        static REPORTED: Mutex<Option<(String, std::time::Instant)>> = Mutex::new(None);
+        let mut reported = REPORTED.lock();
+        if !reported.as_ref().is_some_and(|(k, at)| k == key && at.elapsed().as_secs() < 10) {
+            *reported = Some((key.to_string(), std::time::Instant::now()));
+            TRANSLATION_REFUSED.store(true, Ordering::Relaxed);
+        }
+        return Some(body);
+    };
     let (bytes, mime, cache) = std::str::from_utf8(&raw)
         .ok()
         .and_then(|text| render_caption(text, auto, srv3_url))
@@ -517,7 +559,7 @@ pub(super) fn playlist_url(base: &str, uri: &str) -> Option<String> {
 }
 
 fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, audio: Option<&str>, prefer_avc: bool) -> std::io::Result<()> {
-    let mut text = PLAYLISTS.lock().iter().find(|(key, _)| key == url).map(|(_, text)| text.clone());
+    let mut text = cached_playlist(url);
     if text.is_none() {
         text = take_opening(url).and_then(|(body, _)| std::str::from_utf8(&body).ok().map(Arc::from));
     }
@@ -536,9 +578,7 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
             if r.status().as_u16() < 400 {
                 if let Ok(body) = r.body_mut().with_config().limit(16 << 20).read_to_string() {
                     let body: Arc<str> = body.into();
-                    if body.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
-                        remember_vod_playlist(url, body.clone());
-                    }
+                    remember_media_playlist(url, body.clone());
                     text = Some(body);
                     break;
                 }
@@ -561,6 +601,119 @@ fn serve_playlist(conn: &mut TcpStream, p: &Proxy, url: &str, max_height: u32, a
     conn.write_all(head.as_bytes())?;
     conn.write_all(body.as_bytes())?;
     conn.flush()
+}
+
+#[derive(Clone, Copy)]
+struct PassSpan {
+    start: u64,
+    len: Option<u64>,
+    total: Option<u64>,
+}
+
+fn invalid_pass(message: &str) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+}
+
+/// Describe the bytes carried by the HTTP response, not the requested range.
+fn pass_span(
+    r: &ureq::http::Response<ureq::Body>,
+    requested: Option<(u64, Option<u64>)>,
+) -> std::io::Result<PassSpan> {
+    let hdr = |name: &str| r.headers().get(name).and_then(|v| v.to_str().ok());
+    if r.headers().contains_key("content-encoding")
+        && !hdr("content-encoding").is_some_and(|v| v.eq_ignore_ascii_case("identity"))
+    {
+        return Err(invalid_pass("encoded media response cannot be resumed by byte offset"));
+    }
+    let length = if r.headers().contains_key("content-length") {
+        Some(hdr("content-length").and_then(|v| v.parse::<u64>().ok())
+            .ok_or_else(|| invalid_pass("invalid media Content-Length"))?)
+    } else {
+        None
+    };
+    match r.status().as_u16() {
+        200 if matches!(requested, None | Some((0, None))) => {
+            Ok(PassSpan { start: 0, len: length, total: length })
+        }
+        206 => {
+            let (wanted_start, wanted_end) = requested
+                .ok_or_else(|| invalid_pass("unexpected partial media response"))?;
+            let (positions, size) = hdr("content-range")
+                .and_then(|v| v.strip_prefix("bytes "))
+                .and_then(|v| v.split_once('/'))
+                .ok_or_else(|| invalid_pass("missing or malformed media Content-Range"))?;
+            let (first, last) = positions.split_once('-')
+                .and_then(|(a, b)| Some((a.parse::<u64>().ok()?, b.parse::<u64>().ok()?)))
+                .ok_or_else(|| invalid_pass("invalid media Content-Range positions"))?;
+            let total = if size == "*" {
+                None
+            } else {
+                Some(size.parse::<u64>().map_err(|_| invalid_pass("invalid media total size"))?)
+            };
+            let len = last.checked_sub(first).and_then(|n| n.checked_add(1))
+                .ok_or_else(|| invalid_pass("invalid media Content-Range length"))?;
+            if first != wanted_start
+                || wanted_end.is_some_and(|end| last > end)
+                || total.is_some_and(|n| last >= n)
+                || length.is_some_and(|n| n != len)
+            {
+                return Err(invalid_pass("media Content-Range does not match request"));
+            }
+            Ok(PassSpan { start: first, len: Some(len), total })
+        }
+        _ => Err(invalid_pass("unexpected media response status or ignored initial range")),
+    }
+}
+
+/// Validate a recovery response and determine the number of bytes to discard
+/// from its body. A known original length is never enlarged by a retry.
+fn resume_pass_span(
+    r: &ureq::http::Response<ureq::Body>,
+    original: &mut PassSpan,
+    offset: u64,
+    expected: &mut Option<u64>,
+) -> std::io::Result<u64> {
+    let end = expected.map(|len| original.start + (len - 1));
+    let whole = r.status().as_u16() == 200;
+    let resumed = pass_span(r, if whole { None } else { Some((offset, end)) })?;
+    if let (Some(a), Some(b)) = (original.total, resumed.total) {
+        if a != b {
+            return Err(invalid_pass("media representation length changed during resume"));
+        }
+    }
+
+    if whole {
+        // Range ignored: the body starts at zero. Only the requested suffix
+        // will be forwarded, even if the server sends the entire resource.
+        if let Some(total) = resumed.total {
+            if offset > total || end.is_some_and(|last| last >= total) {
+                return Err(invalid_pass("full resume response cannot cover requested bytes"));
+            }
+            if expected.is_none() {
+                *expected = Some(total - original.start);
+            }
+        }
+        original.total = original.total.or(resumed.total);
+        return Ok(offset);
+    }
+
+    let len = resumed.len.ok_or_else(|| invalid_pass("missing resumed range length"))?;
+    if let Some(last) = end {
+        if len != last - offset + 1 {
+            return Err(invalid_pass("resumed range does not reach original end"));
+        }
+    } else {
+        // An initially lengthless full response needs a known representation
+        // end before a partial response can prove it completed that response.
+        let total = resumed.total
+            .ok_or_else(|| invalid_pass("cannot establish end of resumed media"))?;
+        if len != total - offset {
+            return Err(invalid_pass("resumed range does not reach representation end"));
+        }
+        *expected = Some(total - original.start);
+    }
+    original.total = original.total.or(resumed.total);
+    Ok(0)
 }
 
 /// Plain pass-through (HLS segments): forwards the request and streams the reply.
@@ -602,29 +755,36 @@ Connection: close
         return conn.flush();
     };
     let status = r.status().as_u16();
+    let mut span = match pass_span(&r, range) {
+        Ok(span) => span,
+        Err(e) => {
+            if crate::perf::on() {
+                eprintln!("[proxy] invalid media response: {e}");
+            }
+            return conn.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        }
+    };
     let hdr = |k: &str| r.headers().get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
     let mut head = format!(
         "HTTP/1.1 {status} {}\r\nContent-Type: {}\r\nConnection: close\r\n",
         if status == 206 { "Partial Content" } else { "OK" },
         hdr("content-type").unwrap_or_else(|| "application/octet-stream".into())
     );
-    let length = hdr("content-length");
-    let can_have_body = status >= 200 && status != 204 && status != 304;
-    let chunked = length.is_none() && can_have_body;
-    // where a resumed request has to end: YouTube refuses open-ended ranges
-    let (start, end) = range.unwrap_or((0, None));
-    let end = end.or_else(|| length.as_deref()?.parse::<u64>().ok().filter(|l| *l > 0).map(|l| start + l - 1));
-    if let Some(l) = length {
+    let mut expected = span.len;
+    let chunked = expected.is_none();
+    if let Some(l) = expected {
         head.push_str(&format!("Content-Length: {l}\r\n"));
-    } else if chunked {
+    } else {
         head.push_str("Transfer-Encoding: chunked\r\n");
     }
     if let Some(cr) = hdr("content-range") {
         head.push_str(&format!("Content-Range: {cr}\r\n"));
     }
+    // A strong validator, when supplied, helps detect a changed representation.
+    let etag = hdr("etag").filter(|tag| tag.starts_with('"') && tag.ends_with('"'));
     head.push_str("\r\n");
     conn.write_all(head.as_bytes())?;
-    if head_only || !can_have_body {
+    if head_only {
         return Ok(());
     }
     let mut body = r.into_body().into_reader();
@@ -633,47 +793,52 @@ Connection: close
     let mut buf = [0; 32 * 1024];
     let mut writer = std::io::BufWriter::with_capacity(buf.len() + 32, conn);
     loop {
-        let n = match body.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            // The upstream read failed part-way, typically because mpv paused with
-            // a full cache and stopped reading until the agent's body timeout (a
-            // total budget) ran out. A cut-off segment corrupts the picture until
-            // the video is reloaded, so carry on from the same byte instead.
-            Err(e) => {
-                if crate::perf::on() {
-                    eprintln!("[proxy] segment read error after {sent} bytes: {e}");
+        if expected == Some(sent) {
+            break;
+        }
+        let limit = expected.map_or(buf.len() as u64, |n| (n - sent).min(buf.len() as u64)) as usize;
+        let error = match body.read(&mut buf[..limit]) {
+            Ok(0) if expected.is_none() => break,
+            Ok(0) => std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "incomplete media response"),
+            Ok(n) => {
+                if chunked {
+                    write!(writer, "{n:x}\r\n")?;
+                    writer.write_all(&buf[..n])?;
+                    writer.write_all(b"\r\n")?;
+                } else {
+                    writer.write_all(&buf[..n])?;
                 }
-                resumes += 1;
-                if resumes > 5 {
-                    return Err(e);
-                }
-                let Some(r) = open_pass(url, Some((start + sent, end))) else { return Err(e) };
-                let whole = r.status().as_u16() == 200;
-                body = r.into_body().into_reader();
-                if whole {
-                    // the server ignored the range: skip what mpv already has
-                    let skip = start + sent;
-                    if std::io::copy(&mut (&mut body).take(skip), &mut std::io::sink())? < skip {
-                        return Err(e);
-                    }
-                }
+                writer.flush()?;
+                sent += n as u64;
                 continue;
             }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => e,
         };
-        if chunked {
-            // ureq exposes the decoded body. Give libavformat an explicit end of
-            // segment while still forwarding bytes as soon as they arrive.
-            write!(writer, "{n:x}\r\n")?;
-            writer.write_all(&buf[..n])?;
-            writer.write_all(b"\r\n")?;
-        } else {
-            writer.write_all(&buf[..n])?;
+        if crate::perf::on() {
+            eprintln!("[proxy] segment read error after {sent} bytes: {error}");
         }
-        writer.flush()?;
-        sent += n as u64;
+        resumes += 1;
+        if resumes > 5 {
+            return Err(error);
+        }
+        let offset = span.start.checked_add(sent)
+            .ok_or_else(|| invalid_pass("media resume offset overflow"))?;
+        let end = expected.map(|len| span.start + (len - 1));
+        let Some(r) = open_pass(url, Some((offset, end))) else { return Err(error) };
+        if let Some(tag) = etag.as_deref() {
+            if r.headers().get("etag").is_some_and(|v| v.to_str().ok() != Some(tag)) {
+                return Err(invalid_pass("media ETag changed during resume"));
+            }
+        }
+        let skip = resume_pass_span(&r, &mut span, offset, &mut expected)?;
+        body = r.into_body().into_reader();
+        if skip != 0 && std::io::copy(&mut (&mut body).take(skip), &mut std::io::sink())? != skip {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "incomplete media prefix"));
+        }
     }
+    // Only finish a chunked response after the original span has completed.
+    // Errors above close the connection without sending the terminating chunk.
     if chunked {
         writer.write_all(b"0\r\n\r\n")?;
     }
@@ -686,7 +851,9 @@ fn open_pass(url: &str, range: Option<(u64, Option<u64>)>) -> Option<ureq::http:
         if attempt > 0 {
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
-        let mut req = agent(url).get(url).header("User-Agent", crate::api::http::BROWSER_UA);
+        let mut req = agent(url).get(url)
+            .header("User-Agent", crate::api::http::BROWSER_UA)
+            .header("Accept-Encoding", "identity");
         let rg;
         if let Some((a, b)) = range {
             rg = match b {
@@ -975,7 +1142,7 @@ pub(super) fn prefetch_opening(master_url: &str, max_height: u32, audio: Option<
     let master_url = master_url.to_owned();
     let audio = audio.map(str::to_owned);
     std::thread::spawn(move || {
-        let master = PLAYLISTS.lock().iter().find(|(key, _)| *key == master_url).map(|(_, t)| t.clone()).or_else(|| fetch_text(&master_url));
+        let master = fetch_text(&master_url);
         let Some(master) = master else { return };
         let Some(selected) = select_master(&master, max_height, audio.as_deref(), prefer_avc) else { return };
         for uri in rendition_uris(&selected) {
@@ -1106,11 +1273,12 @@ fn take_opening(url: &str) -> Option<Body> {
 }
 
 fn fetch_text(url: &str) -> Option<Arc<str>> {
+    if let Some(text) = cached_playlist(url) {
+        return Some(text);
+    }
     let (body, _) = fetch_bytes(url)?;
     let text: Arc<str> = std::str::from_utf8(&body).ok()?.into();
-    if text.lines().any(|l| l.trim() == "#EXT-X-ENDLIST") {
-        remember_vod_playlist(url, text.clone());
-    }
+    remember_media_playlist(url, text.clone());
     Some(text)
 }
 
@@ -1133,7 +1301,7 @@ fn fetch_bytes(url: &str) -> Option<Body> {
 
 #[cfg(test)]
 mod opening_tests {
-    use super::opening_media;
+    use super::*;
 
     const PLAYLIST: &str = "#EXTM3U
 #EXT-X-MAP:URI=\"init.mp4\"
@@ -1151,6 +1319,17 @@ s4.ts
 ";
 
     #[test]
+    fn opening_reuses_only_complete_audio_playlists() {
+        let url = "https://example.invalid/audio.m3u8?track=original";
+        remember_media_playlist(url, PLAYLIST.trim_end_matches("#EXT-X-ENDLIST\n").into());
+        assert!(cached_playlist(url).is_none());
+
+        remember_media_playlist(url, PLAYLIST.into());
+        assert_eq!(fetch_text(url).as_deref(), Some(PLAYLIST));
+        assert!(cached_playlist("https://example.invalid/audio.m3u8?track=dub").is_none());
+    }
+
+    #[test]
     fn from_the_start_takes_the_init_and_first_segments() {
         assert_eq!(opening_media(PLAYLIST, 0.0), ["init.mp4", "s0.ts", "s1.ts", "s2.ts"]);
     }
@@ -1158,6 +1337,18 @@ s4.ts
     #[test]
     fn resuming_takes_the_first_segment_and_the_ones_at_the_position() {
         assert_eq!(opening_media(PLAYLIST, 12.0), ["init.mp4", "s0.ts", "s2.ts", "s3.ts", "s4.ts"]);
+    }
+}
+
+#[cfg(test)]
+mod caption_fallback_tests {
+    use super::without_translation;
+
+    #[test]
+    fn only_translated_captions_have_an_original_to_fall_back_to() {
+        assert_eq!(without_translation("https://x/api/timedtext?v=a&fmt=vtt&tlang=de").as_deref(), Some("https://x/api/timedtext?v=a&fmt=vtt"));
+        assert_eq!(without_translation("https://x/api/timedtext?v=a&fmt=vtt"), None);
+        assert_eq!(without_translation("https://x/api/timedtext"), None);
     }
 }
 
@@ -1398,6 +1589,167 @@ mod range_prefetch_tests {
             assert_ne!(reader.read_line(&mut request).unwrap(), 0);
         }
         request.to_ascii_lowercase()
+    }
+
+    // A mock CDN whose first response is interrupted after a known prefix.
+    // Keep the read timeout unchanged: the timeout variant leaves the first
+    // socket open until the proxy's real per-read timeout causes a second GET.
+    fn accept_pass(listener: &TcpListener, wait: Duration) -> TcpStream {
+        let deadline = Instant::now() + wait;
+        loop {
+            match listener.accept() {
+                Ok((socket, _)) => {
+                    socket.set_nonblocking(false).unwrap();
+                    return socket;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("mock CDN did not receive request: {e}"),
+            }
+        }
+    }
+
+    fn interrupted_pass(
+        initial_range: &str,
+        first: &'static [u8],
+        resume_range: &'static str,
+        second: &'static [u8],
+        timeout: bool,
+    ) -> Vec<u8> {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        upstream.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/segment", upstream.local_addr().unwrap());
+        let p = proxy().unwrap();
+        let id = register(p, &url, None, PASS);
+        let expected_initial = initial_range.to_ascii_lowercase();
+        let server = std::thread::spawn(move || {
+            let mut socket = accept_pass(&upstream, Duration::from_secs(5));
+            let first_request = request(&socket);
+            assert!(first_request.contains("accept-encoding: identity\r\n"), "{first_request}");
+            if expected_initial.is_empty() {
+                assert!(!first_request.contains("\r\nrange:"), "{first_request}");
+            } else {
+                assert!(first_request.contains(&expected_initial), "{first_request}");
+            }
+            socket.write_all(first).unwrap();
+            let held = if timeout {
+                Some(socket)
+            } else {
+                drop(socket);
+                None
+            };
+            let mut resumed = accept_pass(&upstream, Duration::from_secs(if timeout { 20 } else { 5 }));
+            let resumed_request = request(&resumed);
+            assert!(resumed_request.contains(resume_range), "{resumed_request}");
+            assert!(resumed_request.contains("accept-encoding: identity\r\n"), "{resumed_request}");
+            resumed.write_all(second).unwrap();
+            drop(held);
+        });
+        let mut client = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        write!(client, "GET /{}/p/{id} HTTP/1.1\r\nHost: localhost\r\n{initial_range}Connection: close\r\n\r\n", p.token).unwrap();
+        let mut result = Vec::new();
+        let read = client.read_to_end(&mut result);
+        server.join().unwrap();
+        read.unwrap();
+        result
+    }
+
+    fn pass_body(response: &[u8]) -> &[u8] {
+        let end = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        &response[end + 4..]
+    }
+
+    #[test]
+    fn hls_pass_resumes_after_real_read_timeout() {
+        let response = interrupted_pass(
+            "",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc",
+            "range: bytes=3-5\r\n",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndef",
+            true,
+        );
+        assert!(response.starts_with(b"HTTP/1.1 200 OK\r\n"));
+        assert_eq!(pass_body(&response), b"abcdef");
+    }
+
+    #[test]
+    fn hls_pass_resumes_after_premature_eof() {
+        let response = interrupted_pass(
+            "",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc",
+            "range: bytes=3-5\r\n",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndef",
+            false,
+        );
+        assert_eq!(pass_body(&response), b"abcdef");
+    }
+
+    #[test]
+    fn hls_pass_ignored_resume_range_does_not_overrun_bounded_span() {
+        let response = interrupted_pass(
+            "Range: bytes=2-5\r\n",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/8\r\nContent-Length: 4\r\nConnection: close\r\n\r\ncd",
+            "range: bytes=4-5\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabcdefgh",
+            false,
+        );
+        assert!(response.starts_with(b"HTTP/1.1 206 Partial Content\r\n"));
+        assert_eq!(pass_body(&response), b"cdef");
+    }
+
+    #[test]
+    fn hls_pass_rejects_resume_with_wrong_offset() {
+        let response = interrupted_pass(
+            "",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc",
+            "range: bytes=3-5\r\n",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/6\r\nContent-Length: 4\r\nConnection: close\r\n\r\ncdef",
+            false,
+        );
+        // Headers were already sent; failure is represented by a short body,
+        // never by appending bytes at the wrong offset or another status line.
+        assert_eq!(pass_body(&response), b"abc");
+    }
+
+    #[test]
+    fn hls_pass_rejects_resume_with_changed_total() {
+        let response = interrupted_pass(
+            "",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc",
+            "range: bytes=3-5\r\n",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/7\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndef",
+            false,
+        );
+        assert_eq!(pass_body(&response), b"abc");
+    }
+
+    #[test]
+    fn hls_pass_rejects_chunked_resume_without_provable_end() {
+        let response = interrupted_pass(
+            "",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n3\r\nabc\r\n",
+            "range: bytes=3-\r\n",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/*\r\nContent-Length: 3\r\nConnection: close\r\n\r\ndef",
+            false,
+        );
+        let body = pass_body(&response);
+        assert!(body.windows(3).any(|w| w == b"abc"), "{body:?}");
+        assert!(!body.ends_with(b"0\r\n\r\n"), "{body:?}");
+        assert!(!body.windows(3).any(|w| w == b"def"), "{body:?}");
+    }
+
+    #[test]
+    fn hls_pass_rejects_invalid_content_range_length() {
+        let response = interrupted_pass(
+            "",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nabc",
+            "range: bytes=3-5\r\n",
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 2\r\nConnection: close\r\n\r\nde",
+            false,
+        );
+        assert_eq!(pass_body(&response), b"abc");
     }
 
     #[test]
