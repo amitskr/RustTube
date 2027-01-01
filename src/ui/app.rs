@@ -2632,6 +2632,16 @@ impl AppView {
         }
     }
 
+    /// Closes the current tab, or the window when that tab is the last one.
+    pub(crate) fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() > 1 {
+            self.close_tab(self.active_tab, window, cx);
+            return;
+        }
+        crate::save_window_bounds(window, cx);
+        window.remove_window();
+    }
+
     pub fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.bg_opened = (0, 0);
         if self.tabs.len() < 2 || index >= self.tabs.len() || self.tabs[index].pinned {

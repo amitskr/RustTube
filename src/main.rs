@@ -11,6 +11,8 @@ mod incognito;
 mod lan_cast;
 mod links;
 mod locale;
+#[cfg(target_os = "macos")]
+mod macos_menu;
 #[cfg(windows)]
 mod media_controls;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
@@ -141,6 +143,8 @@ fn main() {
         .run(|cx: &mut App| {
             perf::mark("gpui running");
             gpui_kit::init(cx);
+            #[cfg(target_os = "macos")]
+            macos_menu::init(cx);
             i18n::apply_component_locale();
             perf::mark("gpui_kit init");
             player::preview::init(cx);
