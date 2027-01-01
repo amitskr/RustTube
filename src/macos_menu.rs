@@ -34,41 +34,79 @@ pub fn init(cx: &mut App) {
     cx.on_action(|_: &Hide, cx| cx.hide());
     cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
     cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
-    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Quit, cx| {
+        cx.defer(|cx| {
+            if let Some(window) = crate::ui::pip::main_window(cx) {
+                let _ = window.update(cx, |_, window, cx| crate::save_window_bounds(window, cx));
+            }
+            for player in crate::player::controller::tab_players(cx) {
+                player.update(cx, |p, _| p.save_progress(true));
+            }
+            cx.quit();
+        });
+    });
     cx.on_action(|_: &NewTab, cx| {
         with_main_app(cx, |app, window, cx| {
             app.new_tab(Route::Home, true, window, cx)
         });
     });
     cx.on_action(|_: &CloseTab, cx| {
-        with_main_app(cx, |app, window, cx| app.close_active_tab(window, cx));
+        cx.defer(|cx| {
+            if let Some(pip) = active_pip_window(cx) {
+                let _ = pip.update(cx, |_, window, cx| crate::ui::pip::close(window, cx));
+                return;
+            }
+            if let Some(window) = crate::ui::pip::main_window(cx) {
+                let _ = window.update(cx, |_, window, cx| {
+                    app::restore_window(window);
+                    window.activate_window();
+                    if let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) {
+                        app.update(cx, |app, cx| app.close_active_tab(window, cx));
+                    }
+                });
+            }
+        });
     });
     cx.on_action(|_: &CloseWindow, cx| {
-        with_main_window(cx, |window, cx| {
-            crate::save_window_bounds(window, cx);
-            window.remove_window();
+        cx.defer(|cx| {
+            if let Some(pip) = active_pip_window(cx) {
+                let _ = pip.update(cx, |_, window, cx| crate::ui::pip::close(window, cx));
+                return;
+            }
+            if let Some(window) = crate::ui::pip::main_window(cx) {
+                let _ = window.update(cx, |_, window, cx| {
+                    crate::save_window_bounds(window, cx);
+                    window.remove_window();
+                });
+            }
         });
     });
     cx.on_action(|_: &Reload, cx| {
         with_main_app(cx, |app, window, cx| app.refresh(window, cx));
     });
     cx.on_action(|_: &ToggleFullScreen, cx| {
-        with_main_window(cx, |window, cx| app::toggle_fullscreen(window, cx));
+        with_active_window(cx, |window, is_pip, cx| {
+            if is_pip {
+                window.toggle_fullscreen();
+            } else {
+                app::toggle_fullscreen(window, cx);
+            }
+        });
     });
     cx.on_action(|_: &Minimize, cx| {
-        with_main_window(cx, |window, _| window.minimize_window());
+        with_active_window(cx, |window, _, _| window.minimize_window());
     });
     cx.on_action(|_: &Zoom, cx| {
-        with_main_window(cx, |window, _| window.zoom_window());
+        with_active_window(cx, |window, _, _| window.zoom_window());
     });
-    // Keep Edit items available when no field is focused; focused inputs still
-    // handle these actions first.
-    cx.on_action(|_: &Undo, _: &mut App| {});
-    cx.on_action(|_: &Redo, _: &mut App| {});
-    cx.on_action(|_: &Cut, _: &mut App| {});
-    cx.on_action(|_: &Copy, _: &mut App| {});
-    cx.on_action(|_: &Paste, _: &mut App| {});
-    cx.on_action(|_: &SelectAll, _: &mut App| {});
+    // Keep Edit items available when no field is focused while letting focused
+    // inputs and selectable views handle the actions first.
+    cx.on_action(|_: &Undo, cx: &mut App| cx.propagate());
+    cx.on_action(|_: &Redo, cx: &mut App| cx.propagate());
+    cx.on_action(|_: &Cut, cx: &mut App| cx.propagate());
+    cx.on_action(|_: &Copy, cx: &mut App| cx.propagate());
+    cx.on_action(|_: &Paste, cx: &mut App| cx.propagate());
+    cx.on_action(|_: &SelectAll, cx: &mut App| cx.propagate());
 
     cx.bind_keys([
         KeyBinding::new("cmd-,", OpenSettings, None),
@@ -97,7 +135,7 @@ pub fn init(cx: &mut App) {
 fn menus() -> Vec<Menu> {
     vec![
         Menu::new("RustTube").items([
-            MenuItem::action("Settings...", OpenSettings),
+            MenuItem::action("Settings…", OpenSettings),
             MenuItem::separator(),
             MenuItem::action("Hide RustTube", Hide),
             MenuItem::action("Hide Others", HideOthers),
@@ -129,6 +167,25 @@ fn menus() -> Vec<Menu> {
             MenuItem::action("Zoom", Zoom),
         ]),
     ]
+}
+
+fn active_pip_window(cx: &App) -> Option<AnyWindowHandle> {
+    let active = cx.active_window()?;
+    (Some(active) == crate::ui::pip::handle(cx)).then_some(active)
+}
+
+fn with_active_window(cx: &mut App, f: impl FnOnce(&mut Window, bool, &mut App) + 'static) {
+    cx.defer(move |cx| {
+        let pip = crate::ui::pip::handle(cx);
+        let Some(window) = cx
+            .active_window()
+            .or_else(|| crate::ui::pip::main_window(cx))
+        else {
+            return;
+        };
+        let is_pip = Some(window) == pip;
+        let _ = window.update(cx, |_, window, cx| f(window, is_pip, cx));
+    });
 }
 
 fn with_main_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static) {
