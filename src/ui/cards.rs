@@ -166,6 +166,11 @@ pub fn thumbnail(v: &VideoItem, url: String, w: Pixels, h: Pixels, radius: Pixel
         .rounded(radius)
         .overflow_hidden()
         .bg(p.surface)
+        // DeArrow's answer arrives after the card is shown: keep YouTube's picture
+        // under the new one until that has loaded, instead of blanking the card
+        .when(url != v.thumbnail && !image_cache::is_loaded(&url, cx) && image_cache::is_loaded(&v.thumbnail, cx), |d| {
+            d.child(img(SharedString::from(v.thumbnail.clone())).lazy().absolute().inset_0().size_full().rounded(radius).object_fit(ObjectFit::Cover))
+        })
         // the card's ratio: otherwise the image's own (4:3 for letterboxed
         // sddefault/hqdefault) wins over the size, the image ends up taller than
         // the card and shows top-aligned with the bottom cut off
