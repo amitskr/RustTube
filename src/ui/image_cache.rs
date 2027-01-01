@@ -2,8 +2,8 @@
 //!
 //! gpui keeps every image it has ever decoded unless an image cache is given, so
 //! browsing for a while grows memory without limit. This cache keeps recently
-//! shown images and frees the rest whenever the user moves to another page, and
-//! while one long page is scrolled, the images that went off screen.
+//! shown images and frees the rest whenever the user moves to another page. The
+//! page being scrolled gets a larger budget, so scrolling back doesn't reload it.
 use gpui_kit::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -191,15 +191,20 @@ fn animated(bytes: &[u8]) -> Option<smallvec::SmallVec<[image::Frame; 1]>> {
     )
 }
 
-/// Decoded images above this are freed, least recently shown first.
+/// After moving to another page, images of earlier pages above this are freed,
+/// least recently shown first.
 const BUDGET_BYTES: usize = 48 * 1024 * 1024;
 
-/// On the current page, an image last drawn this long before the newest draw has
-/// scrolled off screen (everything on screen is drawn in the same frame).
-const OFF_SCREEN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+/// What the cache may hold while one page is scrolled. A card's thumbnail takes
+/// 1.6 MB, so this is about 120 of them: several screens, even on a large window
+/// where one screen alone is over `BUDGET_BYTES`.
+const PAGE_BUDGET_BYTES: usize = 192 * 1024 * 1024;
 
-/// How many times a scroll trim retries while the cache stays over budget (what
-/// is on screen alone may be over it, e.g. on a very large window).
+/// How long a redraw gets to mark what is on screen before a trim relies on it.
+const REDRAW_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How many times a scroll trim retries while the cache stays over budget (a
+/// fast scroll can draw more than the budget between two trims).
 const TRIM_ATTEMPTS: u32 = 5;
 
 struct Entry {
@@ -208,8 +213,6 @@ struct Entry {
     used_gen: u64,
     /// render counter when it was last drawn (orders entries of the same generation)
     used_tick: u64,
-    /// when it was last drawn
-    used_at: std::time::Instant,
     bytes: usize,
 }
 
@@ -275,11 +278,10 @@ impl ImageCache for LruImageCache {
 
     fn load(&mut self, resource: &Resource, window: &mut Window, cx: &mut App) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         self.tick += 1;
-        let (g, t, now) = (self.gen_, self.tick, std::time::Instant::now());
-        let e = self.items.entry(key(resource)).or_insert_with(|| Entry { item: Slot::new(resource, cx), used_gen: g, used_tick: t, used_at: now, bytes: 0 });
+        let (g, t) = (self.gen_, self.tick);
+        let e = self.items.entry(key(resource)).or_insert_with(|| Entry { item: Slot::new(resource, cx), used_gen: g, used_tick: t, bytes: 0 });
         e.used_gen = g;
         e.used_tick = t;
-        e.used_at = now;
         let r = e.item.use_image(window);
         if e.bytes == 0 {
             if let Some(Ok(img)) = &r {
@@ -302,35 +304,34 @@ fn record_bytes(entry: &mut usize, total: &mut usize, bytes: usize) {
 impl LruImageCache {
     fn schedule_trim(&mut self, cx: &mut App) {
         // Scrolling a long page draws new images without navigating, so nothing
-        // else would bring the cache back within budget: free what went off screen
-        // shortly after (once the scroll has settled into a frame).
-        if self.total > BUDGET_BYTES && !self.trim_pending {
+        // else would bring the cache back within budget.
+        if self.total > PAGE_BUDGET_BYTES && !self.trim_pending {
             if let Some(images) = cx.try_global::<Images>().map(|i| i.0.clone()) {
                 self.trim_pending = true;
                 cx.spawn(async move |cx| {
-                    let mut wait = std::time::Duration::from_millis(500);
-                    // A quick flick can draw past the budget in less than
-                    // OFF_SCREEN_AFTER, so nothing is off screen yet when the first
-                    // trim runs. Then redraw (so what's on screen gets a newer draw
-                    // time) and try again, a few times, until within budget.
-                    for attempt in 0..TRIM_ATTEMPTS {
-                        cx.background_executor().timer(wait).await;
-                        wait = OFF_SCREEN_AFTER + std::time::Duration::from_millis(100);
-                        let (freed, over) = cx.update(|cx| {
-                            images.update(cx, |c, cx| {
-                                let freed = c.trim_off_screen(cx);
-                                (freed, c.total > BUDGET_BYTES)
-                            })
+                    cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                    for _ in 0..TRIM_ATTEMPTS {
+                        // The page is a cached view: while only the mini player redraws,
+                        // the page's images don't count as drawn although they are on
+                        // screen. Redraw everything first, so what isn't drawn from here
+                        // on really is off screen.
+                        let before_redraw = cx.update(|cx| {
+                            cx.refresh_windows();
+                            images.read(cx).tick
                         });
-                        cx.update(|cx| {
+                        cx.background_executor().timer(REDRAW_WAIT).await;
+                        let over = cx.update(|cx| {
+                            let (freed, over) = images.update(cx, |c, cx| {
+                                let freed = c.trim_off_screen(before_redraw, cx);
+                                (freed, c.total > PAGE_BUDGET_BYTES)
+                            });
                             // a view that wasn't redrawn may still show a freed picture
                             if freed {
                                 crate::ui::app::refresh_all_pages(cx);
-                            } else if over {
-                                cx.refresh_windows();
                             }
+                            over
                         });
-                        if !over || attempt + 1 == TRIM_ATTEMPTS {
+                        if !over {
                             break;
                         }
                     }
@@ -343,31 +344,54 @@ impl LruImageCache {
 
     /// Frees images not drawn on the current page until the cache is within budget.
     fn trim(&mut self, cx: &mut App) -> bool {
-        let gen_ = self.gen_;
-        self.trim_where(|e| e.used_gen < gen_, cx)
+        let keys = self.left_behind();
+        self.free(keys, cx)
     }
 
-    /// Like `trim`, and also frees images of the current page that were scrolled
-    /// off screen (not drawn in the newest frame).
-    fn trim_off_screen(&mut self, cx: &mut App) -> bool {
-        let Some(newest) = self.items.values().map(|e| e.used_at).max() else { return false };
-        let gen_ = self.gen_;
-        self.trim_where(|e| e.used_gen < gen_ || e.used_at + OFF_SCREEN_AFTER < newest, cx)
+    /// Frees images not drawn since `before_redraw` (the `tick` when a redraw of
+    /// everything was asked for) until the cache is within the page's budget.
+    fn trim_off_screen(&mut self, before_redraw: u64, cx: &mut App) -> bool {
+        let keys = self.off_screen(before_redraw);
+        self.free(keys, cx)
     }
 
-    /// Frees the images `may_free` allows, least recently shown first, until the
-    /// cache is a quarter under budget. Nothing happens while it is within budget.
-    fn trim_where(&mut self, may_free: impl Fn(&Entry) -> bool, cx: &mut App) -> bool {
-        if self.total <= BUDGET_BYTES {
-            return false;
+    fn left_behind(&self) -> Vec<u64> {
+        self.over_budget(BUDGET_BYTES, |e| e.used_gen < self.gen_)
+    }
+
+    fn off_screen(&self, before_redraw: u64) -> Vec<u64> {
+        // nothing was drawn (a minimized window): no telling what is on screen
+        if self.tick == before_redraw {
+            return Vec::new();
+        }
+        // An image of this page without a size is still loading or failed: dropping
+        // it frees nothing and would only make it load again.
+        self.over_budget(PAGE_BUDGET_BYTES, |e| e.used_tick <= before_redraw && (e.bytes > 0 || e.used_gen < self.gen_))
+    }
+
+    /// The images to free among those `may_free` allows, least recently shown first,
+    /// to bring the cache a quarter under `budget`. None while it is within budget.
+    fn over_budget(&self, budget: usize, may_free: impl Fn(&Entry) -> bool) -> Vec<u64> {
+        if self.total <= budget {
+            return Vec::new();
         }
         let mut old: Vec<(u64, u64, u64)> = self.items.iter().filter(|(_, e)| may_free(e)).map(|(k, e)| (e.used_gen, e.used_tick, *k)).collect();
         old.sort_unstable();
-        let mut freed = false;
+        let mut left = self.total;
+        let mut keys = Vec::new();
         for (_, _, k) in old {
-            if self.total <= BUDGET_BYTES * 3 / 4 {
+            if left <= budget / 4 * 3 {
                 break;
             }
+            left = left.saturating_sub(self.items[&k].bytes);
+            keys.push(k);
+        }
+        keys
+    }
+
+    fn free(&mut self, keys: Vec<u64>, cx: &mut App) -> bool {
+        let mut freed = false;
+        for k in keys {
             if let Some(e) = self.items.remove(&k) {
                 self.total = self.total.saturating_sub(e.bytes);
                 if let Some(Ok(img)) = e.item.get() {
@@ -380,12 +404,21 @@ impl LruImageCache {
     }
 }
 
+/// True when the image at `url` is loaded, without loading it.
+pub fn is_loaded(url: &str, cx: &App) -> bool {
+    let Some(images) = cx.try_global::<Images>() else { return false };
+    matches!(images.0.read(cx).peek(&Resource::Uri(url.to_string().into())), Some(Ok(_)))
+}
+
 /// Called when the user navigates: images drawn from now on belong to the new page.
 /// A moment later (once the new page has drawn), images over budget are freed and
 /// the pages kept for Back/Forward are told to redraw, so they reload what they need.
 pub fn on_navigate(cx: &mut App) {
     let Some(images) = cx.try_global::<Images>().map(|i| i.0.clone()) else { return };
     images.update(cx, |c, _| c.gen_ += 1);
+    // opening the video already shown keeps its page: redraw it, so its images
+    // belong to the new generation instead of being freed while on screen
+    cx.refresh_windows();
     cx.spawn(async move |cx| {
         cx.background_executor().timer(std::time::Duration::from_millis(1500)).await;
         let _ = cx.update(|cx| {
@@ -410,5 +443,110 @@ mod accounting_tests {
         assert_eq!(total, BUDGET_BYTES + 3);
         record_bytes(&mut entry, &mut total, 4);
         assert_eq!(total, BUDGET_BYTES + 3);
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    use super::{Entry, LruImageCache, Own, Slot, BUDGET_BYTES, PAGE_BUDGET_BYTES};
+    use gpui_kit::Task;
+    use std::cell::RefCell;
+    use std::collections::{HashMap, HashSet};
+    use std::rc::Rc;
+
+    /// a 16:9 thumbnail as decoded for a card
+    const THUMB: usize = 854 * 480 * 4;
+
+    fn cache() -> LruImageCache {
+        LruImageCache { items: HashMap::new(), gen_: 1, tick: 0, total: 0, trim_pending: false }
+    }
+
+    /// Draws image `key`, adding it with `bytes` the first time.
+    fn draw(c: &mut LruImageCache, key: u64, bytes: usize) {
+        c.tick += 1;
+        if !c.items.contains_key(&key) {
+            let item = Slot::Web { state: Rc::new(RefCell::new(Own::Loading(HashSet::new()))), _task: Task::ready(()) };
+            c.items.insert(key, Entry { item, used_gen: 0, used_tick: 0, bytes });
+            c.total += bytes;
+        }
+        let e = c.items.get_mut(&key).unwrap();
+        e.used_gen = c.gen_;
+        e.used_tick = c.tick;
+    }
+
+    #[::core::prelude::v1::test]
+    fn scrolling_several_screens_frees_nothing() {
+        let mut c = cache();
+        // four screens of 24 cards, far over what other pages may keep
+        for key in 0..96 {
+            draw(&mut c, key, THUMB);
+        }
+        assert!(c.total > BUDGET_BYTES);
+        let before = c.tick;
+        for key in 72..96 {
+            draw(&mut c, key, THUMB);
+        }
+        assert!(c.off_screen(before).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn long_scroll_stays_bounded_and_frees_the_oldest_off_screen_images() {
+        let mut c = cache();
+        for key in 0..200 {
+            draw(&mut c, key, THUMB);
+        }
+        let before = c.tick;
+        for key in 180..200 {
+            draw(&mut c, key, THUMB);
+        }
+        let mut freed = c.off_screen(before);
+        freed.sort_unstable();
+        // from the top of the page, in order: the screens just passed stay
+        assert_eq!(freed, (0..freed.len() as u64).collect::<Vec<_>>());
+        let left = c.total - freed.len() * THUMB;
+        assert!(left <= PAGE_BUDGET_BYTES / 4 * 3);
+        assert!(left + THUMB > PAGE_BUDGET_BYTES / 4 * 3);
+    }
+
+    #[::core::prelude::v1::test]
+    fn images_on_screen_are_kept_even_over_budget() {
+        let mut c = cache();
+        for key in 0..200 {
+            draw(&mut c, key, THUMB);
+        }
+        let before = c.tick;
+        // no redraw yet: what is on screen isn't known
+        assert!(c.off_screen(before).is_empty());
+        for key in 0..200 {
+            draw(&mut c, key, THUMB);
+        }
+        assert!(c.off_screen(before).is_empty());
+    }
+
+    #[::core::prelude::v1::test]
+    fn unfinished_images_of_the_page_are_not_dropped() {
+        let mut c = cache();
+        draw(&mut c, 1000, 0);
+        for key in 0..200 {
+            draw(&mut c, key, THUMB);
+        }
+        let before = c.tick;
+        draw(&mut c, 199, THUMB);
+        let freed = c.off_screen(before);
+        assert!(!freed.is_empty());
+        assert!(!freed.contains(&1000));
+    }
+
+    #[::core::prelude::v1::test]
+    fn navigating_returns_to_the_small_budget() {
+        let mut c = cache();
+        for key in 0..100 {
+            draw(&mut c, key, THUMB);
+        }
+        c.gen_ += 1;
+        draw(&mut c, 100, THUMB);
+        let freed = c.left_behind();
+        assert!(!freed.contains(&100));
+        assert!(c.total - freed.len() * THUMB <= BUDGET_BYTES / 4 * 3);
     }
 }
