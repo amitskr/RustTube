@@ -172,6 +172,68 @@ fn recently_uploaded() -> anyhow::Result<Vec<Item>> {
 /// Only the first home load of a session starts from the cache.
 static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// When the running snooze of *Hide Home feed* ends (unix seconds, empty for none).
+const SNOOZE_KEY: &str = "home_feed_snooze_until";
+/// The lengths offered under "Snooze for", in seconds.
+const SNOOZE_PRESETS: [i64; 5] = [5 * 60, 10 * 60, 30 * 60, 3600, MAX_SNOOZE];
+const MAX_SNOOZE: i64 = 24 * 3600;
+
+/// The stored snooze end, or 0 for none. Kept in memory because every redraw reads it.
+fn snooze_cell() -> &'static std::sync::atomic::AtomicI64 {
+    static UNTIL: std::sync::LazyLock<std::sync::atomic::AtomicI64> = std::sync::LazyLock::new(|| {
+        std::sync::atomic::AtomicI64::new(store::kv_get(SNOOZE_KEY).and_then(|v| parse_snooze_until(&v)).unwrap_or(0))
+    });
+    &UNTIL
+}
+
+fn parse_snooze_until(stored: &str) -> Option<i64> {
+    stored.trim().parse::<i64>().ok().filter(|until| *until > 0)
+}
+
+fn snooze_until() -> Option<i64> {
+    Some(snooze_cell().load(std::sync::atomic::Ordering::Relaxed)).filter(|until| *until > 0)
+}
+
+fn set_snooze_until(until: Option<i64>) {
+    let value = until.unwrap_or(0);
+    if snooze_cell().swap(value, std::sync::atomic::Ordering::Relaxed) != value {
+        store::kv_set(SNOOZE_KEY, &until.map(|u| u.to_string()).unwrap_or_default());
+    }
+}
+
+/// Ends the snooze, so turning *Hide Home feed* back on hides the feed at once.
+pub fn clear_snooze() {
+    set_snooze_until(None);
+}
+
+/// Seconds left of the snooze. An end further away than the longest preset means
+/// the clock was moved back, and doesn't count.
+fn snooze_remaining(until: Option<i64>, now: i64) -> Option<i64> {
+    until.map(|until| until.saturating_sub(now)).filter(|left| (1..=MAX_SNOOZE).contains(left))
+}
+
+/// "45s", "4m", "1h" or "1h 12m".
+fn format_snooze_remaining(secs: i64) -> String {
+    let (hours, minutes) = (secs / 3600, secs % 3600 / 60);
+    match (hours, minutes) {
+        (0, 0) => format!("{secs}s"),
+        (0, m) => format!("{m}m"),
+        (h, 0) => format!("{h}h"),
+        (h, m) => format!("{h}h {m}m"),
+    }
+}
+
+/// Seconds until the countdown label changes. At most 30, so a snooze that ran
+/// out while the computer slept is noticed soon after it wakes.
+fn snooze_tick(left: i64) -> u64 {
+    if left < 60 { 1 } else { (left % 60 + 1).min(30) as u64 }
+}
+
+/// The All chip hides the feed while *Hide Home feed* is on and isn't snoozed.
+fn all_feed_hidden(chip: usize, hide_home_feed: bool, snooze_until: Option<i64>, now: i64) -> bool {
+    chip == 0 && hide_home_feed && snooze_remaining(snooze_until, now).is_none()
+}
+
 pub struct HomePage {
     chip: usize,
     items: Load<Arc<Vec<Item>>>,
@@ -183,6 +245,8 @@ pub struct HomePage {
     row_size: (Pixels, Pixels),
     serial: u64,
     feed_hidden: bool,
+    /// counts the snooze down and hides the feed when it ends
+    snooze_timer: Option<Task<()>>,
     /// redraws the music mode button when the mode changes elsewhere
     _music: Subscription,
 }
@@ -282,6 +346,7 @@ impl HomePage {
             row_size: (px(0.), px(0.)),
             serial: 0,
             feed_hidden: false,
+            snooze_timer: None,
             _music: cx.observe_global::<crate::ui::music::MusicMode>(|this, cx| {
                 if this.chip == MUSIC_CHIP {
                     cx.notify();
@@ -290,6 +355,40 @@ impl HomePage {
         };
         s.load(cx);
         s
+    }
+
+    fn should_hide_feed(&self) -> bool {
+        all_feed_hidden(self.chip, store::settings_snapshot().hide_home_feed, snooze_until(), crate::api::json::now())
+    }
+
+    fn snooze(&mut self, secs: i64, cx: &mut Context<Self>) {
+        set_snooze_until(Some(crate::api::json::now() + secs));
+        self.start_snooze_timer(cx);
+        self.load(cx);
+    }
+
+    fn cancel_snooze(&mut self, cx: &mut Context<Self>) {
+        clear_snooze();
+        self.snooze_timer = None;
+        self.load(cx);
+    }
+
+    fn start_snooze_timer(&mut self, cx: &mut Context<Self>) {
+        self.snooze_timer = Some(cx.spawn(async move |this, cx| {
+            while let Some(left) = snooze_remaining(snooze_until(), crate::api::json::now()) {
+                cx.background_executor().timer(std::time::Duration::from_secs(snooze_tick(left))).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                clear_snooze();
+                this.snooze_timer = None;
+                if this.feed_hidden != this.should_hide_feed() {
+                    this.load(cx);
+                }
+            });
+        }));
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
@@ -301,7 +400,7 @@ impl HomePage {
         self.serial += 1;
         let serial = self.serial;
         let chip = self.chip;
-        self.feed_hidden = chip == 0 && store::settings_snapshot().hide_home_feed;
+        self.feed_hidden = self.should_hide_feed();
         if self.feed_hidden {
             cx.notify();
             return;
@@ -540,8 +639,22 @@ impl Render for HomePage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let s = store::settings_snapshot();
-        if self.feed_hidden != (self.chip == 0 && s.hide_home_feed) {
+        if !s.hide_home_feed {
+            clear_snooze();
+        }
+        if self.feed_hidden != self.should_hide_feed() {
             self.load(cx);
+        }
+        let snooze_left = if self.chip == 0 && s.hide_home_feed && !self.feed_hidden {
+            snooze_remaining(snooze_until(), crate::api::json::now())
+        } else {
+            None
+        };
+        // the snooze may have started in another tab or before a restart
+        if snooze_left.is_none() {
+            self.snooze_timer = None;
+        } else if self.snooze_timer.is_none() {
+            self.start_snooze_timer(cx);
         }
         let rem = window.rem_size();
         let width = content_width(cx);
@@ -600,7 +713,28 @@ impl Render for HomePage {
             div().absolute().inset_0().px_6().pt_2().pb_24().child(content).into_any_element()
         };
         let body: AnyElement = match &self.items {
-            _ if self.feed_hidden => div().into_any_element(),
+            _ if self.feed_hidden => message(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(empty_state("eye-off", t("Home feed hidden"), "", cx).pb_4())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap_2()
+                            .child(div().mr_1().text_sm().text_color(p.text2).child(t("Snooze for").to_string()))
+                            .children(SNOOZE_PRESETS.map(|secs| {
+                                pill(SharedString::from(format!("snooze-{secs}")), None, format_snooze_remaining(secs), cx)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.snooze(secs, cx)))
+                            })),
+                    )
+                    .into_any_element(),
+            ),
             Load::Loading => message(spinner(cx).into_any_element()),
             Load::Error(e) => message(error_state(e, cx).into_any_element()),
             Load::Ready(items) => {
@@ -632,14 +766,30 @@ impl Render for HomePage {
             .size_full()
             .flex()
             .flex_col()
-            .child(chip_row("home-chips", &self.chip_scroll, chips, cx.entity_id(), cx).py_3().bg(p.bg))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .bg(p.bg)
+                    .child(chip_row("home-chips", &self.chip_scroll, chips, cx.entity_id(), cx).py_3().flex_1().min_w_0())
+                    .when_some(snooze_left, |d, left| {
+                        d.child(
+                            chip("chip-hide-feed", tf!("Hide feed ({0} left)", format_snooze_remaining(left)), false, cx)
+                                .mr_6()
+                                .on_click(cx.listener(|this, _, _, cx| this.cancel_snooze(cx))),
+                        )
+                    }),
+            )
             .child(scroll_viewport("home-scroll", &self.scroll, body, window, cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{item_key, unique};
+    use super::{
+        MAX_SNOOZE, RECENT, SNOOZE_PRESETS, all_feed_hidden, format_snooze_remaining, item_key, parse_snooze_until,
+        snooze_remaining, snooze_tick, unique,
+    };
     use crate::api::types::{Item, VideoItem};
 
     fn video(id: &str) -> Item {
@@ -661,5 +811,68 @@ mod tests {
     #[test]
     fn unique_keeps_items_without_an_id() {
         assert_eq!(unique(vec![video(""), video("")], &[]).len(), 2);
+    }
+
+    const NOW: i64 = 1_800_000_000;
+
+    #[test]
+    fn all_feed_hides_unless_snoozed() {
+        assert!(all_feed_hidden(0, true, None, NOW));
+        assert!(!all_feed_hidden(0, true, Some(NOW + 1), NOW));
+        assert!(!all_feed_hidden(0, true, Some(NOW + MAX_SNOOZE), NOW));
+        // it hides again the moment the snooze ends
+        assert!(all_feed_hidden(0, true, Some(NOW), NOW));
+        assert!(all_feed_hidden(0, true, Some(NOW - 1), NOW));
+        // the setting is off
+        assert!(!all_feed_hidden(0, false, None, NOW));
+        assert!(!all_feed_hidden(0, false, Some(NOW - 1), NOW));
+        // other chips still load while the All feed stays hidden
+        assert!(!all_feed_hidden(1, true, None, NOW));
+        assert!(!all_feed_hidden(RECENT, true, None, NOW));
+    }
+
+    #[test]
+    fn snooze_ignores_an_end_past_the_longest_preset() {
+        assert_eq!(snooze_remaining(Some(NOW + 90), NOW), Some(90));
+        assert_eq!(snooze_remaining(Some(NOW + MAX_SNOOZE + 1), NOW), None);
+        assert_eq!(snooze_remaining(Some(i64::MAX), NOW), None);
+        assert_eq!(snooze_remaining(None, NOW), None);
+    }
+
+    #[test]
+    fn snooze_time_left_reads_in_seconds_minutes_and_hours() {
+        for (secs, text) in [
+            (1, "1s"),
+            (45, "45s"),
+            (59, "59s"),
+            (60, "1m"),
+            (299, "4m"),
+            (3599, "59m"),
+            (3600, "1h"),
+            (3659, "1h"),
+            (4320, "1h 12m"),
+            (86_399, "23h 59m"),
+        ] {
+            assert_eq!(format_snooze_remaining(secs), text);
+        }
+        assert_eq!(SNOOZE_PRESETS.map(format_snooze_remaining), ["5m", "10m", "30m", "1h", "24h"]);
+    }
+
+    #[test]
+    fn stored_snooze_end_must_be_a_positive_timestamp() {
+        assert_eq!(parse_snooze_until("1800000000"), Some(NOW));
+        assert_eq!(parse_snooze_until(" 1800000000\n"), Some(NOW));
+        for bad in ["", " ", "0", "-5", "soon", "1800000000.5", "99999999999999999999"] {
+            assert_eq!(parse_snooze_until(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn snooze_ticks_when_the_label_changes() {
+        assert_eq!(snooze_tick(1), 1);
+        assert_eq!(snooze_tick(59), 1);
+        assert_eq!(snooze_tick(60), 1);
+        assert_eq!(snooze_tick(70), 11);
+        assert_eq!(snooze_tick(119), 30);
     }
 }
