@@ -26,7 +26,7 @@ actions!(
 /// Registers menu actions, key bindings and the native menu bar.
 pub fn init(cx: &mut App) {
     cx.on_action(|_: &OpenSettings, cx| {
-        with_main_app(cx, |_, window, cx| {
+        with_main_window(cx, |window, cx| {
             // Cmd is still down while the shortcut fires; `navigate` would open a new tab.
             app::navigate_in_current_tab(Route::Settings, window, cx);
         });
@@ -131,22 +131,26 @@ fn menus() -> Vec<Menu> {
     ]
 }
 
-fn with_main_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App)) {
-    let Some(window) = crate::ui::pip::main_window(cx) else {
-        return;
-    };
-    let _ = window.update(cx, |_, window, cx| {
-        app::restore_window(window);
-        window.activate_window();
-        f(window, cx);
+fn with_main_window(cx: &mut App, f: impl FnOnce(&mut Window, &mut App) + 'static) {
+    // Menu and shortcut actions run while GPUI is already updating the window,
+    // and a nested window update is dropped. Run after that update finishes.
+    cx.defer(move |cx| {
+        let Some(window) = crate::ui::pip::main_window(cx) else {
+            return;
+        };
+        let _ = window.update(cx, |_, window, cx| {
+            app::restore_window(window);
+            window.activate_window();
+            f(window, cx);
+        });
     });
 }
 
 fn with_main_app(
     cx: &mut App,
-    f: impl FnOnce(&mut app::AppView, &mut Window, &mut Context<app::AppView>),
+    f: impl FnOnce(&mut app::AppView, &mut Window, &mut Context<app::AppView>) + 'static,
 ) {
-    with_main_window(cx, |window, cx| {
+    with_main_window(cx, move |window, cx| {
         let Some(app) = cx.try_global::<AppHandle>().and_then(|h| h.0.upgrade()) else {
             return;
         };
