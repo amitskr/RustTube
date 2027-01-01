@@ -172,6 +172,17 @@ fn recently_uploaded() -> anyhow::Result<Vec<Item>> {
 /// Only the first home load of a session starts from the cache.
 static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// The All chip hides the feed while *Hide Home feed* is on and the page
+/// hasn't been temporarily revealed.
+fn all_feed_hidden(chip: usize, hide_home_feed: bool, show_hidden_feed: bool) -> bool {
+    chip == 0 && hide_home_feed && !show_hidden_feed
+}
+
+/// A peek lasts only while *Hide Home feed* stays on.
+fn peek_hidden_feed(hide_home_feed: bool, show_hidden_feed: bool) -> bool {
+    hide_home_feed && show_hidden_feed
+}
+
 pub struct HomePage {
     chip: usize,
     items: Load<Arc<Vec<Item>>>,
@@ -183,6 +194,8 @@ pub struct HomePage {
     row_size: (Pixels, Pixels),
     serial: u64,
     feed_hidden: bool,
+    /// temporary peek at the All feed while hide_home_feed stays on
+    show_hidden_feed: bool,
     /// redraws the music mode button when the mode changes elsewhere
     _music: Subscription,
 }
@@ -282,6 +295,7 @@ impl HomePage {
             row_size: (px(0.), px(0.)),
             serial: 0,
             feed_hidden: false,
+            show_hidden_feed: false,
             _music: cx.observe_global::<crate::ui::music::MusicMode>(|this, cx| {
                 if this.chip == MUSIC_CHIP {
                     cx.notify();
@@ -301,7 +315,9 @@ impl HomePage {
         self.serial += 1;
         let serial = self.serial;
         let chip = self.chip;
-        self.feed_hidden = chip == 0 && store::settings_snapshot().hide_home_feed;
+        let hide_home_feed = store::settings_snapshot().hide_home_feed;
+        self.show_hidden_feed = peek_hidden_feed(hide_home_feed, self.show_hidden_feed);
+        self.feed_hidden = all_feed_hidden(chip, hide_home_feed, self.show_hidden_feed);
         if self.feed_hidden {
             cx.notify();
             return;
@@ -540,7 +556,8 @@ impl Render for HomePage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = pal(cx);
         let s = store::settings_snapshot();
-        if self.feed_hidden != (self.chip == 0 && s.hide_home_feed) {
+        self.show_hidden_feed = peek_hidden_feed(s.hide_home_feed, self.show_hidden_feed);
+        if self.feed_hidden != all_feed_hidden(self.chip, s.hide_home_feed, self.show_hidden_feed) {
             self.load(cx);
         }
         let rem = window.rem_size();
@@ -596,11 +613,28 @@ impl Render for HomePage {
                     .into_any_element(),
             );
         }
+        let peeking = self.chip == 0 && s.hide_home_feed && self.show_hidden_feed;
         let message = |content: AnyElement| {
             div().absolute().inset_0().px_6().pt_2().pb_24().child(content).into_any_element()
         };
         let body: AnyElement = match &self.items {
-            _ if self.feed_hidden => div().into_any_element(),
+            _ if self.feed_hidden => message(
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(empty_state("eye-off", t("Home feed hidden"), "", cx))
+                    .child(
+                        pill("show-home-feed", Some("eye"), t("Show feed"), cx).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.show_hidden_feed = true;
+                                this.load(cx);
+                            }),
+                        ),
+                    )
+                    .into_any_element(),
+            ),
             Load::Loading => message(spinner(cx).into_any_element()),
             Load::Error(e) => message(error_state(e, cx).into_any_element()),
             Load::Ready(items) => {
@@ -632,14 +666,30 @@ impl Render for HomePage {
             .size_full()
             .flex()
             .flex_col()
-            .child(chip_row("home-chips", &self.chip_scroll, chips, cx.entity_id(), cx).py_3().bg(p.bg))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .bg(p.bg)
+                    .child(chip_row("home-chips", &self.chip_scroll, chips, cx.entity_id(), cx).py_3().flex_1().min_w_0())
+                    .when(peeking, |d| {
+                        d.child(
+                            chip("chip-hide-feed", t("Hide feed"), false, cx)
+                                .mr_6()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.show_hidden_feed = false;
+                                    this.load(cx);
+                                })),
+                        )
+                    }),
+            )
             .child(scroll_viewport("home-scroll", &self.scroll, body, window, cx))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{item_key, unique};
+    use super::{all_feed_hidden, item_key, peek_hidden_feed, unique};
     use crate::api::types::{Item, VideoItem};
 
     fn video(id: &str) -> Item {
@@ -661,5 +711,24 @@ mod tests {
     #[test]
     fn unique_keeps_items_without_an_id() {
         assert_eq!(unique(vec![video(""), video("")], &[]).len(), 2);
+    }
+
+    #[test]
+    fn all_feed_hides_until_temporarily_revealed() {
+        assert!(all_feed_hidden(0, true, false));
+        assert!(!all_feed_hidden(0, true, true));
+        assert!(!all_feed_hidden(0, false, false));
+        assert!(!all_feed_hidden(0, false, true));
+        // other chips still load while the All feed stays hidden
+        assert!(!all_feed_hidden(1, true, false));
+        assert!(!all_feed_hidden(usize::MAX, true, false));
+    }
+
+    #[test]
+    fn peeking_the_hidden_feed_ends_when_the_setting_is_off() {
+        assert!(peek_hidden_feed(true, true));
+        assert!(!peek_hidden_feed(true, false));
+        assert!(!peek_hidden_feed(false, true));
+        assert!(!peek_hidden_feed(false, false));
     }
 }
