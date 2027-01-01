@@ -2632,6 +2632,18 @@ impl AppView {
         }
     }
 
+    /// Closes the current tab (unless pinned while other tabs are open),
+    /// or the window when it is the last tab.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.len() > 1 {
+            self.close_tab(self.active_tab, window, cx);
+            return;
+        }
+        crate::save_window_bounds(window, cx);
+        window.remove_window();
+    }
+
     pub fn close_tab(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.bg_opened = (0, 0);
         if self.tabs.len() < 2 || index >= self.tabs.len() || self.tabs[index].pinned {
